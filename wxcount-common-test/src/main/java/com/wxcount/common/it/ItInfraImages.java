@@ -27,10 +27,6 @@ public final class ItInfraImages {
     return require("MINIO_IMAGE");
   }
 
-  public static String minioMc() {
-    return require("MINIO_MC_IMAGE");
-  }
-
   public static String mysql() {
     return require("MYSQL_IMAGE");
   }
@@ -43,20 +39,8 @@ public final class ItInfraImages {
     return require("RABBITMQ_IMAGE");
   }
 
-  public static String litellm() {
-    return require("LITELLM_IMAGE");
-  }
-
   public static String hatchet() {
     return require("HATCHET_IMAGE");
-  }
-
-  public static String gotenberg() {
-    return require("GOTENBERG_IMAGE");
-  }
-
-  public static String otelLgtm() {
-    return require("OTEL_LGTM_IMAGE");
   }
 
   private static String require(String envVar) {

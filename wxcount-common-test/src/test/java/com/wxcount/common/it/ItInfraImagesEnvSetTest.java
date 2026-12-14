@@ -36,12 +36,6 @@ class ItInfraImagesEnvSetTest {
   }
 
   @Test
-  @DisplayName("env MINIO_MC_IMAGE set -> returns the value verbatim")
-  void minioMc_envSet_returnsVerbatim() {
-    assertEquals("test-minio-mc-image", ItInfraImages.minioMc());
-  }
-
-  @Test
   @DisplayName("env MYSQL_IMAGE set -> returns the value verbatim")
   void mysql_envSet_returnsVerbatim() {
     assertEquals("test-mysql-image", ItInfraImages.mysql());
@@ -60,26 +54,8 @@ class ItInfraImagesEnvSetTest {
   }
 
   @Test
-  @DisplayName("env LITELLM_IMAGE set -> returns the value verbatim")
-  void litellm_envSet_returnsVerbatim() {
-    assertEquals("test-litellm-image", ItInfraImages.litellm());
-  }
-
-  @Test
   @DisplayName("env HATCHET_IMAGE set -> returns the value verbatim")
   void hatchet_envSet_returnsVerbatim() {
     assertEquals("test-hatchet-image", ItInfraImages.hatchet());
-  }
-
-  @Test
-  @DisplayName("env GOTENBERG_IMAGE set -> returns the value verbatim")
-  void gotenberg_envSet_returnsVerbatim() {
-    assertEquals("test-gotenberg-image", ItInfraImages.gotenberg());
-  }
-
-  @Test
-  @DisplayName("env OTEL_LGTM_IMAGE set -> returns the value verbatim")
-  void otelLgtm_envSet_returnsVerbatim() {
-    assertEquals("test-otel-lgtm-image", ItInfraImages.otelLgtm());
   }
 }

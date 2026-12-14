@@ -46,12 +46,6 @@ class ItInfraImagesTest {
   }
 
   @Test
-  @DisplayName("env MINIO_MC_IMAGE not set -> fail-fast throws InternalErrorException")
-  void minioMc_envMissing_failFast() {
-    assertFailFast(ItInfraImages::minioMc, "MINIO_MC_IMAGE");
-  }
-
-  @Test
   @DisplayName("env MYSQL_IMAGE not set -> fail-fast throws InternalErrorException")
   void mysql_envMissing_failFast() {
     assertFailFast(ItInfraImages::mysql, "MYSQL_IMAGE");
@@ -70,26 +64,8 @@ class ItInfraImagesTest {
   }
 
   @Test
-  @DisplayName("env LITELLM_IMAGE not set -> fail-fast throws InternalErrorException")
-  void litellm_envMissing_failFast() {
-    assertFailFast(ItInfraImages::litellm, "LITELLM_IMAGE");
-  }
-
-  @Test
   @DisplayName("env HATCHET_IMAGE not set -> fail-fast throws InternalErrorException")
   void hatchet_envMissing_failFast() {
     assertFailFast(ItInfraImages::hatchet, "HATCHET_IMAGE");
-  }
-
-  @Test
-  @DisplayName("env GOTENBERG_IMAGE not set -> fail-fast throws InternalErrorException")
-  void gotenberg_envMissing_failFast() {
-    assertFailFast(ItInfraImages::gotenberg, "GOTENBERG_IMAGE");
-  }
-
-  @Test
-  @DisplayName("env OTEL_LGTM_IMAGE not set -> fail-fast throws InternalErrorException")
-  void otelLgtm_envMissing_failFast() {
-    assertFailFast(ItInfraImages::otelLgtm, "OTEL_LGTM_IMAGE");
   }
 }
