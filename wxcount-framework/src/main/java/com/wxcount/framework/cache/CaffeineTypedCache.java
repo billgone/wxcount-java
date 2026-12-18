@@ -53,6 +53,9 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
             key,
             k -> {
               V value = loader.apply(k);
+              if (value == null || value.expiresAt().isBefore(clock.instant())) {
+                return null;
+              }
               holder.set(value);
               return value;
             });
@@ -105,7 +108,14 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
 
   private static long remainingNanos(Clock clock, ExpiringCacheValue value) {
     Duration remaining = Duration.between(clock.instant(), value.expiresAt());
-    return Math.max(0, remaining.toNanos());
+    if (remaining.isZero() || remaining.isNegative()) {
+      return 0;
+    }
+
+    if (remaining.compareTo(Duration.ofNanos(Long.MAX_VALUE - 1)) >= 0) {
+      return Long.MAX_VALUE;
+    }
+    return remaining.toNanos() + 1;
   }
 
   static <K, V extends ExpiringCacheValue> Cache<K, V> buildCache(
