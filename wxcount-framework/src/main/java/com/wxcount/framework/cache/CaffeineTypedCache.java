@@ -10,10 +10,9 @@ import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.Ticker;
 import com.wxcount.common.cache.ExpiringCacheValue;
 import com.wxcount.common.cache.TypedCache;
-import com.wxcount.common.error.SystemErrorCode;
-import com.wxcount.common.exception.SystemException;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiPredicate;
@@ -25,7 +24,6 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
   private final Clock clock;
   private final Ticker ticker;
 
-  @SuppressWarnings("PMD.UnusedPrivateField")
   private final AtomicLong lastInvalidationNanos = new AtomicLong();
 
   CaffeineTypedCache(Cache<K, V> cache, Clock clock, Ticker ticker) {
@@ -64,22 +62,43 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
 
   @Override
   public void invalidate(K key, Enum<?> reason) {
-    throw new SystemException(SystemErrorCode.ILLEGAL_STATE, "失效操作尚未实现");
+    lastInvalidationNanos.set(ticker.read());
+    cache.invalidate(key);
   }
 
   @Override
   public int invalidateIf(BiPredicate<K, V> predicate, Enum<?> reason) {
-    throw new SystemException(SystemErrorCode.ILLEGAL_STATE, "失效操作尚未实现");
+    lastInvalidationNanos.set(ticker.read());
+    AtomicInteger removed = new AtomicInteger();
+    cache
+        .asMap()
+        .forEach(
+            (k, v) -> {
+              if (predicate.test(k, v)) {
+                cache.invalidate(k);
+                removed.incrementAndGet();
+              }
+            });
+    return removed.get();
   }
 
   @Override
   public void invalidateAll() {
-    throw new SystemException(SystemErrorCode.ILLEGAL_STATE, "失效操作尚未实现");
+    lastInvalidationNanos.set(ticker.read());
+    cache.invalidateAll();
   }
 
   @Override
   public boolean containsKey(K key) {
-    throw new SystemException(SystemErrorCode.ILLEGAL_STATE, "存在性探测尚未实现");
+    V cached = cache.getIfPresent(key);
+    if (cached == null) {
+      return false;
+    }
+    if (cached.expiresAt().isBefore(clock.instant())) {
+      cache.invalidate(key);
+      return false;
+    }
+    return true;
   }
 
   @Override

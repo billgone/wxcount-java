@@ -226,6 +226,110 @@ class CaffeineTypedCacheTest {
   }
 
   @Test
+  void invalidate_removesOnlyRequestedKey() {
+    TypedCache<String, TestValue> cache = validBuilder().build();
+    TestValue first = new TestValue(1, NOW.plusSeconds(60));
+    TestValue second = new TestValue(2, NOW.plusSeconds(60));
+    cache.get("first", key -> first);
+    cache.get("second", key -> second);
+
+    cache.invalidate("first", TestReason.RELOAD);
+
+    assertFalse(cache.containsKey("first"));
+    assertTrue(cache.containsKey("second"));
+    assertSame(second, cache.get("second", key -> new TestValue(3, NOW.plusSeconds(60))));
+  }
+
+  @Test
+  void invalidateIf_removesOnlyMatchingEntriesAndReturnsCount() {
+    TypedCache<String, TestValue> cache = validBuilder().build();
+    cache.get("first", key -> new TestValue(1, NOW.plusSeconds(60)));
+    cache.get("second", key -> new TestValue(2, NOW.plusSeconds(60)));
+    cache.get("third", key -> new TestValue(3, NOW.plusSeconds(60)));
+
+    int removed = cache.invalidateIf((key, value) -> value.id() <= 2, TestReason.RELOAD);
+
+    assertEquals(2, removed);
+    assertFalse(cache.containsKey("first"));
+    assertFalse(cache.containsKey("second"));
+    assertTrue(cache.containsKey("third"));
+  }
+
+  @Test
+  void invalidateIf_returnsOneForMatchingKeyAndValueAndZeroWhenNothingMatches() {
+    TypedCache<String, TestValue> cache = validBuilder().build();
+    cache.get("first", key -> new TestValue(1, NOW.plusSeconds(60)));
+    cache.get("second", key -> new TestValue(2, NOW.plusSeconds(60)));
+
+    int removed =
+        cache.invalidateIf(
+            (key, value) -> "first".equals(key) && value.id() == 1, TestReason.RELOAD);
+
+    assertEquals(1, removed);
+    assertFalse(cache.containsKey("first"));
+    assertTrue(cache.containsKey("second"));
+    assertEquals(0, cache.invalidateIf((key, value) -> value.id() < 0, TestReason.RELOAD));
+    assertTrue(cache.containsKey("second"));
+  }
+
+  @Test
+  void invalidateAll_removesAllEntries() {
+    TypedCache<String, TestValue> cache = validBuilder().build();
+    cache.get("first", key -> new TestValue(1, NOW.plusSeconds(60)));
+    cache.get("second", key -> new TestValue(2, NOW.plusSeconds(60)));
+
+    cache.invalidateAll();
+
+    assertEquals(0, cache.estimatedSize());
+  }
+
+  @Test
+  void containsKey_detectsPresentMissingInvalidatedAndExpiredEntries() {
+    AtomicReference<Instant> currentTime = new AtomicReference<>(NOW);
+    TypedCache<String, TestValue> cache = mutableBuilder(currentTime).ticker(() -> 0L).build();
+    TestValue value = new TestValue(1, NOW.plusSeconds(5));
+
+    assertFalse(cache.containsKey("missing"));
+    cache.get("key", key -> value);
+    assertTrue(cache.containsKey("key"));
+
+    cache.invalidate("key", TestReason.RELOAD);
+    assertFalse(cache.containsKey("key"));
+
+    cache.get("key", key -> value);
+    currentTime.set(NOW.plusSeconds(5).plusNanos(1));
+    assertEquals(1, cache.estimatedSize(), "固定 Ticker 下 Caffeine 不得提前自动清除条目");
+    assertFalse(cache.containsKey("key"));
+    assertEquals(0, cache.estimatedSize(), "containsKey 发现 Clock 已过期时必须主动清除条目");
+  }
+
+  @Test
+  void containsKey_doesNotTriggerLoading() {
+    TypedCache<String, TestValue> cache = validBuilder().build();
+    TestValue value = new TestValue(1, NOW.plusSeconds(60));
+    AtomicInteger loadCount = new AtomicInteger();
+    cache.get(
+        "key",
+        key -> {
+          loadCount.incrementAndGet();
+          return value;
+        });
+
+    assertTrue(cache.containsKey("key"));
+    assertFalse(cache.containsKey("missing"));
+    assertEquals(1, loadCount.get(), "containsKey 不得触发 loader");
+  }
+
+  @Test
+  void invalidateAll_onEmptyCacheDoesNotThrow() {
+    TypedCache<String, TestValue> cache = validBuilder().build();
+
+    cache.invalidateAll();
+
+    assertEquals(0, cache.estimatedSize());
+  }
+
+  @Test
   void expiry_returnsZeroWhenExpiresAtEqualsNow() {
     Clock clock = Clock.fixed(NOW, ZoneId.of("UTC"));
     Expiry<String, TestValue> expiry = CaffeineTypedCache.expiry(clock);
@@ -335,4 +439,8 @@ class CaffeineTypedCacheTest {
   }
 
   private record TestValue(long id, Instant expiresAt) implements ExpiringCacheValue {}
+
+  private enum TestReason {
+    RELOAD
+  }
 }
