@@ -12,9 +12,13 @@ import com.wxcount.common.cache.ExpiringCacheValue;
 import com.wxcount.common.cache.TypedCache;
 import java.time.Clock;
 import java.time.Duration;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
 
@@ -23,8 +27,12 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
   private final Cache<K, V> cache;
   private final Clock clock;
   private final Ticker ticker;
+  private final ReentrantLock cacheLock = new ReentrantLock();
+  private final ConcurrentMap<K, InFlight<V>> inFlight = new ConcurrentHashMap<>();
 
   private final AtomicLong lastInvalidationNanos = new AtomicLong();
+
+  private final AtomicBoolean hasInvalidation = new AtomicBoolean();
 
   CaffeineTypedCache(Cache<K, V> cache, Clock clock, Ticker ticker) {
     this.cache = cache;
@@ -34,76 +42,169 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
 
   @Override
   public V get(K key, Function<? super K, ? extends V> loader) {
-    V cached = cache.getIfPresent(key);
+    V cached = validValue(key);
     if (cached != null) {
-      if (cached.expiresAt().isBefore(clock.instant())) {
-        cache.invalidate(key);
-      } else {
-        return cached;
-      }
+      return cached;
     }
 
-    @SuppressWarnings("PMD.UnusedLocalVariable")
-    long started = ticker.read();
-    AtomicReference<V> holder = new AtomicReference<>();
-    V stored =
-        cache.get(
-            key,
-            k -> {
-              V value = loader.apply(k);
-              if (value == null || value.expiresAt().isBefore(clock.instant())) {
-                return null;
-              }
-              holder.set(value);
-              return value;
-            });
-    return stored != null ? stored : holder.get();
+    InFlight<V> flight;
+    long started;
+    boolean loadHere;
+    cacheLock.lock();
+    try {
+      cached = validValue(key);
+      if (cached != null) {
+        return cached;
+      }
+      started = ticker.read();
+      flight = inFlight.get(key);
+      loadHere = flight == null;
+      if (loadHere) {
+        flight = new InFlight<>();
+        inFlight.put(key, flight);
+      }
+    } finally {
+      cacheLock.unlock();
+    }
+    return loadHere ? load(key, loader, flight, started) : await(flight);
+  }
+
+  private V load(K key, Function<? super K, ? extends V> loader, InFlight<V> flight, long started) {
+    try {
+      V value = loader.apply(key);
+      V result = value == null || value.expiresAt().isBefore(clock.instant()) ? null : value;
+      if (result != null) {
+        V cacheValue = result;
+        cacheLock.lock();
+        try {
+          if (!hasInvalidation.get() || started > lastInvalidationNanos.get()) {
+            cache.get(key, ignored -> cacheValue);
+          } else {
+            cache.get(key, ignored -> null);
+          }
+        } finally {
+          cacheLock.unlock();
+        }
+      }
+      flight.result.complete(result);
+      return result;
+    } catch (RuntimeException | Error e) {
+      flight.result.completeExceptionally(e);
+      throw e;
+    } finally {
+      inFlight.remove(key, flight);
+    }
+  }
+
+  private V await(InFlight<V> flight) {
+    try {
+      return flight.result.join();
+    } catch (CompletionException e) {
+      Throwable cause = e.getCause();
+      if (cause instanceof RuntimeException runtimeException) {
+        throw runtimeException;
+      }
+      if (cause instanceof Error error) {
+        throw error;
+      }
+      throw e;
+    }
+  }
+
+  @SuppressWarnings("PMD.CompareObjectsWithEquals")
+  private V validValue(K key) {
+    cacheLock.lock();
+    try {
+      V cached = cache.getIfPresent(key);
+      if (cached != null && cached.expiresAt().isBefore(clock.instant())) {
+        if (cache.getIfPresent(key) == cached) {
+          cache.asMap().remove(key, cached);
+        }
+        return null;
+      }
+      return cached;
+    } finally {
+      cacheLock.unlock();
+    }
   }
 
   @Override
   public void invalidate(K key, Enum<?> reason) {
-    lastInvalidationNanos.set(ticker.read());
-    cache.invalidate(key);
+    long invalidatedAt = ticker.read();
+    cacheLock.lock();
+    try {
+      recordInvalidation(invalidatedAt);
+      cache.invalidate(key);
+    } finally {
+      cacheLock.unlock();
+    }
   }
 
   @Override
   public int invalidateIf(BiPredicate<K, V> predicate, Enum<?> reason) {
-    lastInvalidationNanos.set(ticker.read());
-    AtomicInteger removed = new AtomicInteger();
-    cache
-        .asMap()
-        .forEach(
-            (k, v) -> {
-              if (predicate.test(k, v)) {
-                cache.invalidate(k);
-                removed.incrementAndGet();
-              }
-            });
-    return removed.get();
+    long invalidatedAt = ticker.read();
+    ConcurrentMap<K, V> snapshot;
+    cacheLock.lock();
+    try {
+      recordInvalidation(invalidatedAt);
+      snapshot = new ConcurrentHashMap<>(cache.asMap());
+    } finally {
+      cacheLock.unlock();
+    }
+
+    ConcurrentMap<K, V> matching = new ConcurrentHashMap<>();
+    snapshot.forEach(
+        (key, value) -> {
+          if (predicate.test(key, value)) {
+            matching.put(key, value);
+          }
+        });
+
+    int[] removed = {0};
+    cacheLock.lock();
+    try {
+      matching.forEach(
+          (key, value) -> {
+            if (cache.asMap().remove(key, value)) {
+              removed[0]++;
+            }
+          });
+      return removed[0];
+    } finally {
+      cacheLock.unlock();
+    }
   }
 
   @Override
   public void invalidateAll() {
-    lastInvalidationNanos.set(ticker.read());
-    cache.invalidateAll();
+    long invalidatedAt = ticker.read();
+    cacheLock.lock();
+    try {
+      recordInvalidation(invalidatedAt);
+      cache.invalidateAll();
+    } finally {
+      cacheLock.unlock();
+    }
+  }
+
+  private void recordInvalidation(long invalidatedAt) {
+    lastInvalidationNanos.accumulateAndGet(invalidatedAt, Math::max);
+    hasInvalidation.set(true);
+    inFlight.clear();
   }
 
   @Override
   public boolean containsKey(K key) {
-    V cached = cache.getIfPresent(key);
-    if (cached == null) {
-      return false;
-    }
-    if (cached.expiresAt().isBefore(clock.instant())) {
-      cache.invalidate(key);
-      return false;
-    }
-    return true;
+    return validValue(key) != null;
   }
 
   @Override
   public long estimatedSize() {
     return cache.estimatedSize();
+  }
+
+  private static final class InFlight<V> {
+    private final CompletableFuture<V> result = new CompletableFuture<>();
   }
 
   static <K, V extends ExpiringCacheValue> Expiry<K, V> expiry(Clock clock) {
