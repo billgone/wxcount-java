@@ -59,6 +59,22 @@ class AbstractGroupITBaseResetRedisTest {
   }
 
   @Test
+  @DisplayName("schemaFor 按租户 code 读取动态 schema 属性")
+  void schemaFor_readsTenantSchemaProperty() {
+    when(env().getRequiredProperty("wxcount.it.group.schema.ga")).thenReturn("tenant_ga_x");
+
+    assertThat(base.schemaFor("ga")).isEqualTo("tenant_ga_x");
+  }
+
+  @Test
+  @DisplayName("sharedSchema 读取本组 shared schema 属性")
+  void sharedSchema_readsSharedSchemaProperty() {
+    when(env().getRequiredProperty("wxcount.it.group.schema.shared")).thenReturn("shared_it_x");
+
+    assertThat(base.sharedSchema()).isEqualTo("shared_it_x");
+  }
+
+  @Test
   @DisplayName("无 redis slot 属性 → 零操作：redisTemplate 不被触碰")
   void resetRedis_noRedisSlot_noop() {
     when(env().getProperty(REDIS_SLOT_PROP)).thenReturn(null);

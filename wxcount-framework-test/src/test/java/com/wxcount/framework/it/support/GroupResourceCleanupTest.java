@@ -17,6 +17,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.springframework.core.env.Environment;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -24,7 +25,9 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -90,6 +93,25 @@ class GroupResourceCleanupTest {
   }
 
   @Test
+  @DisplayName("takeSlot 获取失败 → 外层 catch 留痕不抛出，后续 key 仍正常释放")
+  void destroy_slotLookupFails_loggedAndLoopContinues() throws Exception {
+    when(env.getProperty("wxcount.it.group.pg-slot")).thenReturn("slot-ut-lookup-boom");
+    when(env.getProperty("wxcount.it.group.redis-slot")).thenReturn("slot-ut-redis-after");
+    KailashSlot redisSlot = registerSlot("slot-ut-redis-after");
+
+    try (MockedStatic<GroupBootstrap> bootstrap =
+        mockStatic(GroupBootstrap.class, CALLS_REAL_METHODS)) {
+      bootstrap
+          .when(() -> GroupBootstrap.takeSlot("slot-ut-lookup-boom"))
+          .thenThrow(new IllegalStateException("slot registry unavailable"));
+
+      assertThatCode(cleanup::destroy).doesNotThrowAnyException();
+    }
+
+    verify(redisSlot).close();
+  }
+
+  @Test
   @DisplayName("非 PG slot（redis）→ 直接 close 释放并从注册表移除，不做 schema drop")
   void destroy_nonPgSlot_closesWithoutDrop() throws Exception {
     when(env.getProperty("wxcount.it.group.redis-slot")).thenReturn("slot-ut-redis");
@@ -115,6 +137,29 @@ class GroupResourceCleanupTest {
     verify(slot).close();
 
     verify(slot, never()).urls();
+  }
+
+  @Test
+  @DisplayName("PG slot 的 tenants 属性为空白 → 仅 drop shared schema，仍正常 close")
+  void destroy_pgSlotBlankTenants_dropsOnlySharedSchema() throws Exception {
+    when(env.getProperty("wxcount.it.group.pg-slot")).thenReturn("slot-ut-pg-blank-tenants");
+    when(env.getProperty("wxcount.it.group.schema.shared")).thenReturn("shared_it_ut_blank");
+    when(env.getProperty("wxcount.it.group.tenants")).thenReturn("   ");
+    KailashSlot pgSlot = registerSlot("slot-ut-pg-blank-tenants");
+    when(pgSlot.urls()).thenReturn(Map.of("jdbc", MOCK_URL));
+    when(pgSlot.credentials()).thenReturn(new SlotCredentials("u", "p", null));
+
+    List<String> executed = new ArrayList<>();
+    Driver driver = mockDriverRecording(executed);
+    DriverManager.registerDriver(driver);
+    try {
+      cleanup.destroy();
+    } finally {
+      DriverManager.deregisterDriver(driver);
+    }
+
+    assertThat(executed).containsExactly("DROP SCHEMA IF EXISTS shared_it_ut_blank CASCADE");
+    verify(pgSlot).close();
   }
 
   @Test

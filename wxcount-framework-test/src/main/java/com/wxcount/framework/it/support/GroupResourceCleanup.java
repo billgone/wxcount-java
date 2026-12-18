@@ -45,20 +45,27 @@ public class GroupResourceCleanup implements DisposableBean {
       if (slotId == null) {
         continue;
       }
+      try {
 
-      try (KailashSlot slot = GroupBootstrap.takeSlot(slotId)) {
+        @SuppressWarnings("PMD.CloseResource")
+        KailashSlot slot = GroupBootstrap.takeSlot(slotId);
         if (slot == null) {
 
           log.warn(
               "[GroupResourceCleanup] slotId={} not found in SLOTS registry, skip return", slotId);
           continue;
         }
-        if (PG_SLOT_KEY.equals(key)) {
-          dropGroupSchemas(slot);
+
+        try (KailashSlot ignored = slot) {
+          if (PG_SLOT_KEY.equals(key)) {
+            dropGroupSchemas(slot);
+          }
+          log.info("[GroupResourceCleanup] returned slot {}", slotId);
+        } catch (Exception e) {
+          log.error("[GroupResourceCleanup] release failed: {}", slotId, e);
         }
-        log.info("[GroupResourceCleanup] returned slot {}", slotId);
       } catch (Exception e) {
-        log.error("[GroupResourceCleanup] release failed: {}", slotId, e);
+        log.error("[GroupResourceCleanup] slot lookup failed: {}", slotId, e);
       }
     }
   }
