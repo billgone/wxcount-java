@@ -4,18 +4,25 @@
  */
 package com.wxcount.framework.cache;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Ticker;
 import com.wxcount.common.cache.ExpiringCacheValue;
 import com.wxcount.common.cache.TypedCache;
 import com.wxcount.common.error.SystemErrorCode;
 import com.wxcount.common.exception.SystemException;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
+import java.time.Duration;
 
 public final class TypedCacheBuilder<K, V extends ExpiringCacheValue> {
 
   private Long maximumSize;
   private Clock clock;
   private Ticker ticker;
+  private String metricPrefix;
+  private MeterRegistry meterRegistry;
+  private Class<? extends Enum<?>> invalidationReasonType;
 
   private TypedCacheBuilder() {}
 
@@ -38,6 +45,16 @@ public final class TypedCacheBuilder<K, V extends ExpiringCacheValue> {
     return this;
   }
 
+  public TypedCacheBuilder<K, V> metrics(
+      String metricPrefix,
+      MeterRegistry registry,
+      Class<? extends Enum<?>> invalidationReasonType) {
+    this.metricPrefix = metricPrefix;
+    this.meterRegistry = registry;
+    this.invalidationReasonType = invalidationReasonType;
+    return this;
+  }
+
   public TypedCache<K, V> build() {
     if (maximumSize == null || maximumSize <= 0) {
       throw new SystemException(SystemErrorCode.ILLEGAL_STATE, "maximumSize 必须设置且大于 0");
@@ -48,7 +65,30 @@ public final class TypedCacheBuilder<K, V extends ExpiringCacheValue> {
     if (ticker == null) {
       throw new SystemException(SystemErrorCode.ILLEGAL_STATE, "ticker 必须设置");
     }
-    return new CaffeineTypedCache<>(
-        CaffeineTypedCache.buildCache(maximumSize, clock, ticker), clock, ticker);
+    Cache<K, V> cache = buildCache(maximumSize, clock, ticker);
+    CacheMetrics metrics =
+        CacheMetrics.create(cache, metricPrefix, meterRegistry, invalidationReasonType);
+    return new CaffeineTypedCache<>(cache, clock, ticker, metrics);
+  }
+
+  static <K, V extends ExpiringCacheValue> Cache<K, V> buildCache(
+      long maximumSize, Clock clock, Ticker ticker) {
+    return Caffeine.newBuilder()
+        .maximumSize(maximumSize)
+        .ticker(ticker)
+        .expireAfter(CaffeineTypedCache.expiry(clock))
+        .build();
+  }
+
+  static long remainingNanos(Clock clock, ExpiringCacheValue value) {
+    Duration remaining = Duration.between(clock.instant(), value.expiresAt());
+    if (remaining.isZero() || remaining.isNegative()) {
+      return 0;
+    }
+
+    if (remaining.compareTo(Duration.ofNanos(Long.MAX_VALUE - 1)) >= 0) {
+      return Long.MAX_VALUE;
+    }
+    return remaining.toNanos() + 1;
   }
 }

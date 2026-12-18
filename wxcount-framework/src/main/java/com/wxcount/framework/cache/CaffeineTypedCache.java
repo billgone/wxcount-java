@@ -5,15 +5,12 @@
 package com.wxcount.framework.cache;
 
 import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.Ticker;
 import com.wxcount.common.cache.ExpiringCacheValue;
 import com.wxcount.common.cache.TypedCache;
 import java.time.Clock;
-import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -29,77 +26,137 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
   private final Ticker ticker;
   private final ReentrantLock cacheLock = new ReentrantLock();
   private final ConcurrentMap<K, InFlight<V>> inFlight = new ConcurrentHashMap<>();
+  private final CacheMetrics metrics;
 
   private final AtomicLong lastInvalidationNanos = new AtomicLong();
 
   private final AtomicBoolean hasInvalidation = new AtomicBoolean();
 
   CaffeineTypedCache(Cache<K, V> cache, Clock clock, Ticker ticker) {
+    this(cache, clock, ticker, null);
+  }
+
+  CaffeineTypedCache(Cache<K, V> cache, Clock clock, Ticker ticker, CacheMetrics metrics) {
     this.cache = cache;
     this.clock = clock;
     this.ticker = ticker;
+    this.metrics = metrics;
   }
 
   @Override
   public V get(K key, Function<? super K, ? extends V> loader) {
     V cached = validValue(key);
     if (cached != null) {
+      recordRequest(true);
       return cached;
     }
 
-    InFlight<V> flight;
-    long started;
+    InFlight<V> flight = null;
+    long started = 0;
     boolean loadHere;
     cacheLock.lock();
     try {
       cached = validValue(key);
       if (cached != null) {
-        return cached;
-      }
-      started = ticker.read();
-      flight = inFlight.get(key);
-      loadHere = flight == null;
-      if (loadHere) {
-        flight = new InFlight<>();
-        inFlight.put(key, flight);
+        loadHere = false;
+      } else {
+        started = ticker.read();
+        flight = inFlight.get(key);
+        loadHere = flight == null;
+        if (loadHere) {
+          flight = new InFlight<>();
+          inFlight.put(key, flight);
+        }
       }
     } finally {
       cacheLock.unlock();
     }
-    return loadHere ? load(key, loader, flight, started) : await(flight);
-  }
-
-  private V load(K key, Function<? super K, ? extends V> loader, InFlight<V> flight, long started) {
-    try {
-      V value = loader.apply(key);
-      V result = value == null || value.expiresAt().isBefore(clock.instant()) ? null : value;
-      if (result != null) {
-        V cacheValue = result;
+    if (cached != null) {
+      recordRequest(true);
+      return cached;
+    }
+    if (loadHere) {
+      try {
+        recordRequest(false);
+      } catch (RuntimeException | Error e) {
         cacheLock.lock();
         try {
-          if (!hasInvalidation.get() || started > lastInvalidationNanos.get()) {
-            cache.get(key, ignored -> cacheValue);
-          } else {
-            cache.get(key, ignored -> null);
-          }
+          inFlight.remove(key, flight);
         } finally {
           cacheLock.unlock();
         }
+        flight.result.completeExceptionally(e);
+        throw e;
       }
-      flight.result.complete(result);
-      return result;
-    } catch (RuntimeException | Error e) {
-      flight.result.completeExceptionally(e);
-      throw e;
+      return load(key, loader, flight, started);
+    }
+    recordRequest(false);
+    return await(flight);
+  }
+
+  private V load(K key, Function<? super K, ? extends V> loader, InFlight<V> flight, long started) {
+    long sample = metrics == null ? 0 : metrics.startLoad();
+    try {
+      V value;
+      try {
+        value = loader.apply(key);
+      } catch (RuntimeException | Error e) {
+        flight.result.completeExceptionally(e);
+        recordLoadAfterFailure(e, sample);
+        throw e;
+      }
+      if (value == null || value.expiresAt().isBefore(clock.instant())) {
+        flight.result.complete(null);
+        recordLoad("not_found", sample);
+        return null;
+      }
+
+      String outcome;
+      try {
+        V cacheValue = value;
+        cacheLock.lock();
+        try {
+          boolean store = !hasInvalidation.get() || started > lastInvalidationNanos.get();
+          outcome = store ? "stored" : "discarded";
+          cache.get(key, ignored -> store ? cacheValue : null);
+        } finally {
+          cacheLock.unlock();
+        }
+      } catch (RuntimeException | Error e) {
+        flight.result.completeExceptionally(e);
+        recordLoadAfterFailure(e, sample);
+        throw e;
+      }
+      flight.result.complete(value);
+      recordLoad(outcome, sample);
+      return value;
     } finally {
       inFlight.remove(key, flight);
+    }
+  }
+
+  private void recordRequest(boolean hit) {
+    if (metrics != null) {
+      metrics.recordRequest(hit);
+    }
+  }
+
+  private void recordLoad(String outcome, long sample) {
+    if (metrics != null) {
+      metrics.recordLoad(outcome, sample);
+    }
+  }
+
+  private void recordLoadAfterFailure(Throwable failure, long sample) {
+    if (metrics != null) {
+      metrics.recordLoadAfterFailure(failure, sample);
     }
   }
 
   private V await(InFlight<V> flight) {
     try {
       return flight.result.join();
-    } catch (CompletionException e) {
+    } catch (RuntimeException e) {
       Throwable cause = e.getCause();
       if (cause instanceof RuntimeException runtimeException) {
         throw runtimeException;
@@ -130,60 +187,111 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
 
   @Override
   public void invalidate(K key, Enum<?> reason) {
+    validateInvalidationReason(reason);
+    long sample = metrics == null ? 0 : metrics.startInvalidation();
     long invalidatedAt = ticker.read();
-    cacheLock.lock();
     try {
-      recordInvalidation(invalidatedAt);
-      cache.invalidate(key);
-    } finally {
-      cacheLock.unlock();
+      cacheLock.lock();
+      try {
+        recordInvalidation(invalidatedAt);
+        cache.invalidate(key);
+      } finally {
+        cacheLock.unlock();
+      }
+    } catch (RuntimeException | Error e) {
+      stopInvalidationTimerAfterFailure(e, sample);
+      throw e;
     }
+    stopInvalidationTimer(sample);
+    recordInvalidationCount(reason);
   }
 
   @Override
   public int invalidateIf(BiPredicate<K, V> predicate, Enum<?> reason) {
+    validateInvalidationReason(reason);
+    long sample = metrics == null ? 0 : metrics.startInvalidation();
     long invalidatedAt = ticker.read();
-    ConcurrentMap<K, V> snapshot;
-    cacheLock.lock();
+    int removed;
     try {
-      recordInvalidation(invalidatedAt);
-      snapshot = new ConcurrentHashMap<>(cache.asMap());
-    } finally {
-      cacheLock.unlock();
-    }
+      ConcurrentMap<K, V> snapshot;
+      cacheLock.lock();
+      try {
+        recordInvalidation(invalidatedAt);
+        snapshot = new ConcurrentHashMap<>(cache.asMap());
+      } finally {
+        cacheLock.unlock();
+      }
 
-    ConcurrentMap<K, V> matching = new ConcurrentHashMap<>();
-    snapshot.forEach(
-        (key, value) -> {
-          if (predicate.test(key, value)) {
-            matching.put(key, value);
-          }
-        });
-
-    int[] removed = {0};
-    cacheLock.lock();
-    try {
-      matching.forEach(
+      ConcurrentMap<K, V> matching = new ConcurrentHashMap<>();
+      snapshot.forEach(
           (key, value) -> {
-            if (cache.asMap().remove(key, value)) {
-              removed[0]++;
+            if (predicate.test(key, value)) {
+              matching.put(key, value);
             }
           });
-      return removed[0];
-    } finally {
-      cacheLock.unlock();
+
+      cacheLock.lock();
+      try {
+        int[] removedCount = {0};
+        matching.forEach(
+            (key, value) -> {
+              if (cache.asMap().remove(key, value)) {
+                removedCount[0]++;
+              }
+            });
+        removed = removedCount[0];
+      } finally {
+        cacheLock.unlock();
+      }
+    } catch (RuntimeException | Error e) {
+      stopInvalidationTimerAfterFailure(e, sample);
+      throw e;
     }
+    stopInvalidationTimer(sample);
+    recordInvalidationCount(reason);
+    return removed;
   }
 
   @Override
   public void invalidateAll() {
+    long sample = metrics == null ? 0 : metrics.startInvalidation();
     long invalidatedAt = ticker.read();
-    cacheLock.lock();
     try {
-      recordInvalidation(invalidatedAt);
-      cache.invalidateAll();
-    } finally {
-      cacheLock.unlock();
+      cacheLock.lock();
+      try {
+        recordInvalidation(invalidatedAt);
+        cache.invalidateAll();
+      } finally {
+        cacheLock.unlock();
+      }
+    } catch (RuntimeException | Error e) {
+      stopInvalidationTimerAfterFailure(e, sample);
+      throw e;
+    }
+    stopInvalidationTimer(sample);
+  }
+
+  private void stopInvalidationTimer(long sample) {
+    if (metrics != null) {
+      metrics.recordInvalidationLatency(sample);
+    }
+  }
+
+  private void stopInvalidationTimerAfterFailure(Throwable failure, long sample) {
+    if (metrics != null) {
+      metrics.recordInvalidationLatencyAfterFailure(failure, sample);
+    }
+  }
+
+  private void validateInvalidationReason(Enum<?> reason) {
+    if (metrics != null) {
+      metrics.validateInvalidationReason(reason);
+    }
+  }
+
+  private void recordInvalidationCount(Enum<?> reason) {
+    if (metrics != null) {
+      metrics.recordInvalidation(reason);
     }
   }
 
@@ -211,12 +319,12 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
     return new Expiry<>() {
       @Override
       public long expireAfterCreate(K key, V value, long currentTime) {
-        return remainingNanos(clock, value);
+        return TypedCacheBuilder.remainingNanos(clock, value);
       }
 
       @Override
       public long expireAfterUpdate(K key, V value, long currentTime, long currentDuration) {
-        return remainingNanos(clock, value);
+        return TypedCacheBuilder.remainingNanos(clock, value);
       }
 
       @Override
@@ -224,26 +332,5 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
         return currentDuration;
       }
     };
-  }
-
-  private static long remainingNanos(Clock clock, ExpiringCacheValue value) {
-    Duration remaining = Duration.between(clock.instant(), value.expiresAt());
-    if (remaining.isZero() || remaining.isNegative()) {
-      return 0;
-    }
-
-    if (remaining.compareTo(Duration.ofNanos(Long.MAX_VALUE - 1)) >= 0) {
-      return Long.MAX_VALUE;
-    }
-    return remaining.toNanos() + 1;
-  }
-
-  static <K, V extends ExpiringCacheValue> Cache<K, V> buildCache(
-      long maximumSize, Clock clock, Ticker ticker) {
-    return Caffeine.newBuilder()
-        .maximumSize(maximumSize)
-        .ticker(ticker)
-        .expireAfter(expiry(clock))
-        .build();
   }
 }
