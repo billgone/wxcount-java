@@ -226,10 +226,69 @@ class JsonRpcServerTest {
     JsonRpcServer server = newServer();
     AtomicReference<JsonRpcResponse> late = new AtomicReference<>();
     server.setLateResultHandler((key, correlation, resp) -> late.set(resp));
+    assertThat(server.lateResultHandler()).isNotNull();
     WebSocketSession session = openSession(server, "agent-1");
     pushMessage(server, session, "{\"jsonrpc\":\"2.0\",\"result\":\"late\",\"id\":42}");
     assertThat(late.get()).isNotNull();
     assertThat(late.get().id()).isEqualTo(42L);
+  }
+
+  @Test
+  void lateResultDropAndListenerFailureAreContainedAndLogged() throws Exception {
+    JsonRpcServer server = newServer();
+    WebSocketSession session = openSession(server, "agent-1");
+    Logger serverLogger = (Logger) LoggerFactory.getLogger(JsonRpcServer.class);
+    ch.qos.logback.classic.Level oldLevel = serverLogger.getLevel();
+    serverLogger.setLevel(ch.qos.logback.classic.Level.DEBUG);
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    serverLogger.addAppender(appender);
+    try {
+      pushMessage(server, session, "{\"jsonrpc\":\"2.0\",\"result\":\"dropped\",\"id\":42}");
+
+      RuntimeException listenerFailure = new RuntimeException("listener failed");
+      server.setLateResultHandler(
+          (key, correlation, response) -> {
+            throw listenerFailure;
+          });
+      assertThatCode(
+              () ->
+                  pushMessage(
+                      server, session, "{\"jsonrpc\":\"2.0\",\"result\":\"failed\",\"id\":43}"))
+          .doesNotThrowAnyException();
+
+      assertThat(
+              appender.list.stream()
+                  .map(ILoggingEvent::getFormattedMessage)
+                  .filter(m -> m.contains("unmatched response dropped"))
+                  .count())
+          .isEqualTo(1);
+      assertThat(
+              appender.list.stream()
+                  .map(ILoggingEvent::getFormattedMessage)
+                  .filter(m -> m.contains("lateResult listener failed"))
+                  .count())
+          .isEqualTo(1);
+    } finally {
+      serverLogger.detachAppender(appender);
+      serverLogger.setLevel(oldLevel);
+    }
+  }
+
+  @Test
+  void invokeSendFailureFailsFutureAndClearsCorrelation() throws Exception {
+    JsonRpcServer server = newServer();
+    AtomicReference<String> lateCorrelation = new AtomicReference<>("<unset>");
+    server.setLateResultHandler((key, correlation, response) -> lateCorrelation.set(correlation));
+    WebSocketSession session = openSession(server, "agent-1");
+    doThrow(new IOException("send failed")).when(session).sendMessage(any(TextMessage.class));
+
+    CompletableFuture<JsonRpcResponse> future =
+        server.invoke("agent-1", "x.y", null, Duration.ofSeconds(5), "op-failed");
+
+    assertFailsWithCode(future, IjsonrpcErrorCode.CONNECTION_FAILED);
+    pushMessage(server, session, "{\"jsonrpc\":\"2.0\",\"result\":\"late\",\"id\":1}");
+    assertThat(lateCorrelation.get()).as("发送失败后迟到响应不得携带已清理的 correlation").isNull();
   }
 
   @Test

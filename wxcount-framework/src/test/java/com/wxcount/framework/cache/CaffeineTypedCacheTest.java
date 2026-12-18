@@ -5,6 +5,7 @@
 package com.wxcount.framework.cache;
 
 import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.Policy;
 import com.github.benmanes.caffeine.cache.Ticker;
@@ -21,6 +22,10 @@ import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.distribution.HistogramSnapshot;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -32,6 +37,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -159,6 +166,132 @@ class CaffeineTypedCacheTest {
       release.countDown();
       executor.shutdownNow();
     }
+  }
+
+  @Test
+  void metrics_failureHelpersHandleSelfSuppressionAndSuccessfulTimer() {
+    RuntimeException failure = new RuntimeException("加载与指标同时失败");
+    FailingCounterRegistry registry =
+        new FailingCounterRegistry(METRIC_PREFIX + ".loads", "failed", failingCounter(failure));
+    CacheMetrics metrics =
+        CacheMetrics.create(
+            Caffeine.newBuilder().build(), METRIC_PREFIX, registry, TestReason.class);
+
+    metrics.recordLoadAfterFailure(failure, System.nanoTime());
+
+    assertEquals(0, failure.getSuppressed().length);
+
+    SimpleMeterRegistry timerRegistry = new SimpleMeterRegistry();
+    CacheMetrics timerMetrics =
+        CacheMetrics.create(
+            Caffeine.newBuilder().build(), METRIC_PREFIX, timerRegistry, TestReason.class);
+    RuntimeException primaryFailure = new RuntimeException("主异常");
+
+    timerMetrics.recordInvalidationLatencyAfterFailure(primaryFailure, System.nanoTime());
+
+    assertEquals(0, primaryFailure.getSuppressed().length);
+    assertEquals(1L, timerRegistry.get(METRIC_PREFIX + ".invalidate.latency").timer().count());
+  }
+
+  @Test
+  void get_cacheWriteFailureCompletesFlightAndAllowsRetry() {
+    RecordingCache delegate = new RecordingCache(Caffeine.newBuilder().build());
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    CacheMetrics metrics = CacheMetrics.create(delegate, METRIC_PREFIX, registry, TestReason.class);
+    CaffeineTypedCache<String, TestValue> cache =
+        new CaffeineTypedCache<>(
+            delegate, Clock.fixed(NOW, ZoneId.of("UTC")), Ticker.systemTicker(), metrics);
+    TestValue value = new TestValue(1, NOW.plusSeconds(60));
+    RuntimeException writeFailure = new RuntimeException("缓存写入失败");
+    delegate.failNextWrite(writeFailure);
+
+    assertSame(
+        writeFailure, assertThrows(RuntimeException.class, () -> cache.get("key", key -> value)));
+    assertEquals(1.0, counter(registry, "loads", "outcome", "failed"));
+    assertFalse(cache.containsKey("key"));
+
+    assertSame(value, cache.get("key", key -> value));
+    assertEquals(1.0, counter(registry, "loads", "outcome", "stored"));
+  }
+
+  @Test
+  void invalidate_cacheFailuresArePropagatedAfterRecordingLatency() {
+    RecordingCache delegate = new RecordingCache(Caffeine.newBuilder().build());
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    CacheMetrics metrics = CacheMetrics.create(delegate, METRIC_PREFIX, registry, TestReason.class);
+    CaffeineTypedCache<String, TestValue> cache =
+        new CaffeineTypedCache<>(
+            delegate, Clock.fixed(NOW, ZoneId.of("UTC")), Ticker.systemTicker(), metrics);
+    cache.get("key", key -> new TestValue(1, NOW.plusSeconds(60)));
+    RuntimeException invalidateFailure = new RuntimeException("条目失效失败");
+    RuntimeException invalidateAllFailure = new RuntimeException("全部失效失败");
+
+    delegate.failNextInvalidation(invalidateFailure);
+    assertSame(
+        invalidateFailure,
+        assertThrows(RuntimeException.class, () -> cache.invalidate("key", TestReason.RELOAD)));
+
+    delegate.failNextInvalidationAll(invalidateAllFailure);
+    assertSame(invalidateAllFailure, assertThrows(RuntimeException.class, cache::invalidateAll));
+
+    assertEquals(2L, registry.get(METRIC_PREFIX + ".invalidate.latency").timer().count());
+  }
+
+  @Test
+  void get_waitingCallerReceivesOriginalError() throws Exception {
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    TypedCache<String, TestValue> cache = metricsBuilder(registry).build();
+    AssertionError loaderFailure = new AssertionError("加载失败");
+    CountDownLatch loading = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    Function<String, TestValue> loader =
+        key -> {
+          loading.countDown();
+          await(release, "释放会失败的共享加载");
+          throw loaderFailure;
+        };
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      Future<TestValue> creator = executor.submit(() -> cache.get("key", loader));
+      assertTrue(loading.await(10, TimeUnit.SECONDS));
+      Future<TestValue> waiter = executor.submit(() -> cache.get("key", loader));
+      awaitMissCount(registry, 2);
+      release.countDown();
+
+      ExecutionException creatorError =
+          assertThrows(ExecutionException.class, () -> creator.get(10, TimeUnit.SECONDS));
+      ExecutionException waiterError =
+          assertThrows(ExecutionException.class, () -> waiter.get(10, TimeUnit.SECONDS));
+      assertSame(loaderFailure, creatorError.getCause());
+      assertSame(loaderFailure, waiterError.getCause());
+      assertEquals(1.0, counter(registry, "loads", "outcome", "failed"));
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  void await_rethrowsCompletionExceptionForNonRuntimeCause() throws Exception {
+    TypedCache<String, TestValue> cache = validBuilder().build();
+    Class<?> flightType = Class.forName(CaffeineTypedCache.class.getName() + "$InFlight");
+    Constructor<?> constructor = flightType.getDeclaredConstructor();
+    constructor.setAccessible(true);
+    Object flight = constructor.newInstance();
+    Field resultField = flightType.getDeclaredField("result");
+    resultField.setAccessible(true);
+    @SuppressWarnings("unchecked")
+    CompletableFuture<Object> result = (CompletableFuture<Object>) resultField.get(flight);
+    Exception checkedFailure = new Exception("已检查异常");
+    result.completeExceptionally(checkedFailure);
+    Method await = CaffeineTypedCache.class.getDeclaredMethod("await", flightType);
+    await.setAccessible(true);
+
+    InvocationTargetException thrown =
+        assertThrows(InvocationTargetException.class, () -> await.invoke(cache, flight));
+
+    assertTrue(thrown.getCause() instanceof CompletionException);
+    assertSame(checkedFailure, thrown.getCause().getCause());
   }
 
   @Test
@@ -1327,6 +1460,9 @@ class CaffeineTypedCacheTest {
     private final AtomicBoolean pauseNextRead = new AtomicBoolean();
     private final CountDownLatch readReturned = new CountDownLatch(1);
     private final CountDownLatch releaseRead = new CountDownLatch(1);
+    private final AtomicReference<RuntimeException> writeFailure = new AtomicReference<>();
+    private final AtomicReference<RuntimeException> invalidationFailure = new AtomicReference<>();
+    private final AtomicReference<RuntimeException> invalidateAllFailure = new AtomicReference<>();
 
     private RecordingCache(Cache<String, TestValue> delegate) {
       this.delegate = delegate;
@@ -1334,6 +1470,18 @@ class CaffeineTypedCacheTest {
 
     private void pauseNextRead() {
       pauseNextRead.set(true);
+    }
+
+    private void failNextWrite(RuntimeException failure) {
+      writeFailure.set(failure);
+    }
+
+    private void failNextInvalidation(RuntimeException failure) {
+      invalidationFailure.set(failure);
+    }
+
+    private void failNextInvalidationAll(RuntimeException failure) {
+      invalidateAllFailure.set(failure);
     }
 
     @Override
@@ -1344,6 +1492,10 @@ class CaffeineTypedCacheTest {
           k -> {
             TestValue value = mappingFunction.apply(k);
             mappingResults.add(value);
+            RuntimeException failure = writeFailure.getAndSet(null);
+            if (value != null && failure != null) {
+              throw failure;
+            }
             return value;
           });
     }
@@ -1384,6 +1536,10 @@ class CaffeineTypedCacheTest {
 
     @Override
     public void invalidate(String key) {
+      RuntimeException failure = invalidationFailure.getAndSet(null);
+      if (failure != null) {
+        throw failure;
+      }
       delegate.invalidate(key);
     }
 
@@ -1394,6 +1550,10 @@ class CaffeineTypedCacheTest {
 
     @Override
     public void invalidateAll() {
+      RuntimeException failure = invalidateAllFailure.getAndSet(null);
+      if (failure != null) {
+        throw failure;
+      }
       delegate.invalidateAll();
     }
 

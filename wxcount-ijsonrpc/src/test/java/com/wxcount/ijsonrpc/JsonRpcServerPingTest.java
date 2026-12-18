@@ -22,6 +22,7 @@ import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
@@ -66,6 +67,17 @@ class JsonRpcServerPingTest {
         .contains("\"method\":\"_pong\"")
         .doesNotContain("\"id\"");
     assertThat(received.get()).as("_ping must not bubble to host listener").isNull();
+  }
+
+  @Test
+  void pongSendFailureIsContained() throws Exception {
+    JsonRpcServer server = newServer(60_000);
+    WebSocketSession session = openSession(server, "agent-1");
+    doThrow(new IOException("pong failed")).when(session).sendMessage(any(TextMessage.class));
+
+    assertThatCode(() -> server.handlePing("agent-1", session)).doesNotThrowAnyException();
+
+    verify(session).sendMessage(any(TextMessage.class));
   }
 
   @Test
@@ -168,6 +180,17 @@ class JsonRpcServerPingTest {
     assertThatThrownBy(() -> new JsonRpcServer(JacksonHelper.DEFAULT, Duration.ofMillis(-1)))
         .isInstanceOf(BadRequestException.class);
     assertThatThrownBy(() -> new JsonRpcServer(JacksonHelper.DEFAULT, null))
+        .isInstanceOf(BadRequestException.class);
+  }
+
+  @Test
+  void invalidCorrelationGraceIsRejected() {
+    assertThatThrownBy(
+            () ->
+                new JsonRpcServer(
+                    JacksonHelper.DEFAULT, Duration.ofSeconds(30), Duration.ofMillis(-1)))
+        .isInstanceOf(BadRequestException.class);
+    assertThatThrownBy(() -> new JsonRpcServer(JacksonHelper.DEFAULT, Duration.ofSeconds(30), null))
         .isInstanceOf(BadRequestException.class);
   }
 
