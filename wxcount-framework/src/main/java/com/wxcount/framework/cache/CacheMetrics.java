@@ -19,15 +19,37 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 final class CacheMetrics {
+
+  enum LoadOutcome {
+
+    STORED("stored"),
+
+    NOT_FOUND("not_found"),
+
+    DISCARDED("discarded"),
+
+    FAILED("failed");
+
+    private final String tagValue;
+
+    LoadOutcome(String tagValue) {
+      this.tagValue = tagValue;
+    }
+
+    String tagValue() {
+      return tagValue;
+    }
+  }
+
   private final Class<? extends Enum<?>> invalidationReasonType;
 
   private final Counter hitRequestCounter;
 
   private final Counter missRequestCounter;
 
-  private final ConcurrentMap<String, Counter> loadCounters = new ConcurrentHashMap<>();
+  private final ConcurrentMap<LoadOutcome, Counter> loadCounters = new ConcurrentHashMap<>();
 
-  private final ConcurrentMap<String, Timer> loadTimers = new ConcurrentHashMap<>();
+  private final ConcurrentMap<LoadOutcome, Timer> loadTimers = new ConcurrentHashMap<>();
 
   private final Timer invalidateLatencyTimer;
 
@@ -71,9 +93,11 @@ final class CacheMetrics {
 
     this.hitRequestCounter = registry.counter(metricPrefix + ".requests", "result", "hit");
     this.missRequestCounter = registry.counter(metricPrefix + ".requests", "result", "miss");
-    for (String outcome : new String[] {"stored", "not_found", "discarded", "failed"}) {
-      loadCounters.put(outcome, registry.counter(metricPrefix + ".loads", "outcome", outcome));
-      loadTimers.put(outcome, registry.timer(metricPrefix + ".load.latency", "outcome", outcome));
+    for (LoadOutcome outcome : LoadOutcome.values()) {
+      loadCounters.put(
+          outcome, registry.counter(metricPrefix + ".loads", "outcome", outcome.tagValue()));
+      loadTimers.put(
+          outcome, registry.timer(metricPrefix + ".load.latency", "outcome", outcome.tagValue()));
     }
     FunctionCounter.builder(
             metricPrefix + ".loads.merged",
@@ -103,14 +127,14 @@ final class CacheMetrics {
     }
   }
 
-  void recordLoad(String outcome, long startedNanos) {
+  void recordLoad(LoadOutcome outcome, long startedNanos) {
     loadCounters.get(outcome).increment();
     loadTimers.get(outcome).record(Duration.ofNanos(System.nanoTime() - startedNanos));
   }
 
   void recordLoadAfterFailure(Throwable failure, long startedNanos) {
     try {
-      recordLoad("failed", startedNanos);
+      recordLoad(LoadOutcome.FAILED, startedNanos);
     } catch (RuntimeException | Error metricsFailure) {
       tryAddSuppressed(failure, metricsFailure);
     }

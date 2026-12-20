@@ -100,7 +100,7 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
       }
       if (value == null) {
         flight.complete(null);
-        recordLoad("not_found", sample);
+        recordLoad(CacheMetrics.LoadOutcome.NOT_FOUND, sample);
         return null;
       }
       Instant expiresAt = value.expiresAt();
@@ -114,20 +114,20 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
       }
       if (expiresAt.isBefore(clock.instant())) {
         flight.complete(null);
-        recordLoad("not_found", sample);
+        recordLoad(CacheMetrics.LoadOutcome.NOT_FOUND, sample);
         return null;
       }
 
-      String outcome;
+      CacheMetrics.LoadOutcome outcome;
       try {
         cacheLock.lock();
         try {
           boolean store = !hasInvalidation.get() || started > lastInvalidationNanos.get();
           if (store) {
             cache.put(key, value);
-            outcome = "stored";
+            outcome = CacheMetrics.LoadOutcome.STORED;
           } else {
-            outcome = "discarded";
+            outcome = CacheMetrics.LoadOutcome.DISCARDED;
           }
         } finally {
           cacheLock.unlock();
@@ -158,7 +158,7 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
     }
   }
 
-  private void recordLoad(String outcome, long sample) {
+  private void recordLoad(CacheMetrics.LoadOutcome outcome, long sample) {
     if (metrics != null) {
       metrics.recordLoad(outcome, sample);
     }
