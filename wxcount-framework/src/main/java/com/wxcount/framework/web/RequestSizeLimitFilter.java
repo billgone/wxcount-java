@@ -55,7 +55,9 @@ public class RequestSizeLimitFilter extends OncePerRequestFilter {
           "Request body exceeds the " + maxBodyBytes + "-byte limit");
       return;
     }
-    if (declared < 0 && request.getHeader("Transfer-Encoding") != null) {
+    if (declared < 0
+        && (request.getHeader("Transfer-Encoding") != null
+            || !request.getProtocol().startsWith("HTTP/1."))) {
       log.warn("Chunked request body rejected: uri={}", request.getRequestURI());
       writeJsonResponse(
           response,
@@ -75,14 +77,37 @@ public class RequestSizeLimitFilter extends OncePerRequestFilter {
   private void writeJsonResponse(
       HttpServletResponse response, int status, String code, String messageKey, String message)
       throws IOException {
+    if (response.isCommitted()) {
+      closeResponse(response);
+      return;
+    }
     response.resetBuffer();
     response.setStatus(status);
     response.setContentType("application/json;charset=UTF-8");
     response.setCharacterEncoding("UTF-8");
     ErrorResponse body = new ErrorResponse(code, message, messageKey, null);
-    byte[] bytes = serialize(body).getBytes(StandardCharsets.UTF_8);
+    String json = serialize(body);
+    byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
     response.setContentLengthLong(bytes.length);
-    response.getOutputStream().write(bytes);
+    try {
+      response.getOutputStream().write(bytes);
+    } catch (IllegalStateException outputStreamUnavailable) {
+      response.getWriter().write(json);
+    }
+  }
+
+  private void closeResponse(HttpServletResponse response) {
+    try {
+      response.getOutputStream().close();
+    } catch (IllegalStateException outputStreamUnavailable) {
+      try {
+        response.getWriter().close();
+      } catch (IOException | RuntimeException closeFailure) {
+        log.warn("Failed to close oversized request response", closeFailure);
+      }
+    } catch (IOException closeFailure) {
+      log.warn("Failed to close oversized request response", closeFailure);
+    }
   }
 
   private String serialize(ErrorResponse body) {
