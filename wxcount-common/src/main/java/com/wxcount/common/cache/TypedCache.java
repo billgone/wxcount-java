@@ -4,6 +4,7 @@
  */
 package com.wxcount.common.cache;
 
+import com.wxcount.common.exception.SystemException;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
 

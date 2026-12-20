@@ -9,7 +9,10 @@ import com.github.benmanes.caffeine.cache.Expiry;
 import com.github.benmanes.caffeine.cache.Ticker;
 import com.wxcount.common.cache.ExpiringCacheValue;
 import com.wxcount.common.cache.TypedCache;
+import com.wxcount.common.error.SystemErrorCode;
+import com.wxcount.common.exception.SystemException;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -18,14 +21,16 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
+import lombok.extern.slf4j.Slf4j;
 
+@Slf4j
 public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implements TypedCache<K, V> {
 
   private final Cache<K, V> cache;
   private final Clock clock;
   private final Ticker ticker;
   private final ReentrantLock cacheLock = new ReentrantLock();
-  private final ConcurrentMap<K, InFlight<V>> inFlight = new ConcurrentHashMap<>();
+  private final ConcurrentMap<K, CompletableFuture<V>> inFlight = new ConcurrentHashMap<>();
   private final CacheMetrics metrics;
 
   private final AtomicLong lastInvalidationNanos = new AtomicLong();
@@ -46,30 +51,22 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
   @Override
   public V get(K key, Function<? super K, ? extends V> loader) {
     V cached = validValue(key);
-    if (cached != null) {
-      recordRequest(true);
-      return cached;
-    }
-
-    InFlight<V> flight = null;
+    CompletableFuture<V> flight = null;
     long started = 0;
-    boolean loadHere;
-    cacheLock.lock();
-    try {
-      cached = validValue(key);
-      if (cached != null) {
-        loadHere = false;
-      } else {
-        started = ticker.read();
-        flight = inFlight.get(key);
-        loadHere = flight == null;
-        if (loadHere) {
-          flight = new InFlight<>();
-          inFlight.put(key, flight);
+    boolean loadHere = false;
+    if (cached == null) {
+      cacheLock.lock();
+      try {
+        cached = validValue(key);
+        if (cached == null) {
+          started = ticker.read();
+
+          loadHere = !inFlight.containsKey(key);
+          flight = inFlight.computeIfAbsent(key, ignored -> new CompletableFuture<>());
         }
+      } finally {
+        cacheLock.unlock();
       }
-    } finally {
-      cacheLock.unlock();
     }
     if (cached != null) {
       recordRequest(true);
@@ -79,13 +76,8 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
       try {
         recordRequest(false);
       } catch (RuntimeException | Error e) {
-        cacheLock.lock();
-        try {
-          inFlight.remove(key, flight);
-        } finally {
-          cacheLock.unlock();
-        }
-        flight.result.completeExceptionally(e);
+        inFlight.remove(key, flight);
+        flight.completeExceptionally(e);
         throw e;
       }
       return load(key, loader, flight, started);
@@ -94,43 +86,68 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
     return await(flight);
   }
 
-  private V load(K key, Function<? super K, ? extends V> loader, InFlight<V> flight, long started) {
+  private V load(
+      K key, Function<? super K, ? extends V> loader, CompletableFuture<V> flight, long started) {
     long sample = metrics == null ? 0 : metrics.startLoad();
     try {
       V value;
       try {
         value = loader.apply(key);
       } catch (RuntimeException | Error e) {
-        flight.result.completeExceptionally(e);
+        flight.completeExceptionally(e);
         recordLoadAfterFailure(e, sample);
         throw e;
       }
-      if (value == null || value.expiresAt().isBefore(clock.instant())) {
-        flight.result.complete(null);
+      if (value == null) {
+        flight.complete(null);
+        recordLoad("not_found", sample);
+        return null;
+      }
+      Instant expiresAt = value.expiresAt();
+      if (expiresAt == null) {
+        SystemException failure =
+            new SystemException(
+                SystemErrorCode.ILLEGAL_STATE, "加载返回的条目缺少过期时刻（expiresAt 为 null），不得缓存");
+        flight.completeExceptionally(failure);
+        recordLoadAfterFailure(failure, sample);
+        throw failure;
+      }
+      if (expiresAt.isBefore(clock.instant())) {
+        flight.complete(null);
         recordLoad("not_found", sample);
         return null;
       }
 
       String outcome;
       try {
-        V cacheValue = value;
         cacheLock.lock();
         try {
           boolean store = !hasInvalidation.get() || started > lastInvalidationNanos.get();
-          outcome = store ? "stored" : "discarded";
-          cache.get(key, ignored -> store ? cacheValue : null);
+          if (store) {
+            cache.put(key, value);
+            outcome = "stored";
+          } else {
+            outcome = "discarded";
+          }
         } finally {
           cacheLock.unlock();
         }
       } catch (RuntimeException | Error e) {
-        flight.result.completeExceptionally(e);
+        flight.completeExceptionally(e);
         recordLoadAfterFailure(e, sample);
         throw e;
       }
-      flight.result.complete(value);
+      flight.complete(value);
       recordLoad(outcome, sample);
       return value;
     } finally {
+      if (!flight.isDone()) {
+        flight.completeExceptionally(
+            new SystemException(
+                SystemErrorCode.ILLEGAL_STATE, "加载异常退出且未完成在飞结果（loader 可能偷抛受检异常），等待者收到此兜底系统异常"));
+        log.error(
+            "[typedCache] load exited without completing its in-flight future; waiters completed with SystemException");
+      }
       inFlight.remove(key, flight);
     }
   }
@@ -153,9 +170,9 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
     }
   }
 
-  private V await(InFlight<V> flight) {
+  private V await(CompletableFuture<V> flight) {
     try {
-      return flight.result.join();
+      return flight.join();
     } catch (RuntimeException e) {
       Throwable cause = e.getCause();
       if (cause instanceof RuntimeException runtimeException) {
@@ -170,19 +187,14 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
 
   @SuppressWarnings("PMD.CompareObjectsWithEquals")
   private V validValue(K key) {
-    cacheLock.lock();
-    try {
-      V cached = cache.getIfPresent(key);
-      if (cached != null && cached.expiresAt().isBefore(clock.instant())) {
-        if (cache.getIfPresent(key) == cached) {
-          cache.asMap().remove(key, cached);
-        }
-        return null;
+    V cached = cache.getIfPresent(key);
+    if (cached != null && cached.expiresAt().isBefore(clock.instant())) {
+      if (cache.getIfPresent(key) == cached) {
+        cache.asMap().remove(key, cached);
       }
-      return cached;
-    } finally {
-      cacheLock.unlock();
+      return null;
     }
+    return cached;
   }
 
   @Override
@@ -193,7 +205,7 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
     try {
       cacheLock.lock();
       try {
-        recordInvalidation(invalidatedAt);
+        markInvalidated(invalidatedAt);
         cache.invalidate(key);
       } finally {
         cacheLock.unlock();
@@ -216,7 +228,7 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
       ConcurrentMap<K, V> snapshot;
       cacheLock.lock();
       try {
-        recordInvalidation(invalidatedAt);
+        markInvalidated(invalidatedAt);
         snapshot = new ConcurrentHashMap<>(cache.asMap());
       } finally {
         cacheLock.unlock();
@@ -259,7 +271,7 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
     try {
       cacheLock.lock();
       try {
-        recordInvalidation(invalidatedAt);
+        markInvalidated(invalidatedAt);
         cache.invalidateAll();
       } finally {
         cacheLock.unlock();
@@ -295,7 +307,7 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
     }
   }
 
-  private void recordInvalidation(long invalidatedAt) {
+  private void markInvalidated(long invalidatedAt) {
     lastInvalidationNanos.accumulateAndGet(invalidatedAt, Math::max);
     hasInvalidation.set(true);
     inFlight.clear();
@@ -309,10 +321,6 @@ public final class CaffeineTypedCache<K, V extends ExpiringCacheValue> implement
   @Override
   public long estimatedSize() {
     return cache.estimatedSize();
-  }
-
-  private static final class InFlight<V> {
-    private final CompletableFuture<V> result = new CompletableFuture<>();
   }
 
   static <K, V extends ExpiringCacheValue> Expiry<K, V> expiry(Clock clock) {

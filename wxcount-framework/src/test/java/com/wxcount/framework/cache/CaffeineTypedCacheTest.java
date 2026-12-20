@@ -22,8 +22,6 @@ import io.micrometer.core.instrument.Tags;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.distribution.HistogramSnapshot;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import java.lang.reflect.Constructor;
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.time.Clock;
@@ -47,6 +45,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -169,6 +168,81 @@ class CaffeineTypedCacheTest {
   }
 
   @Test
+  void metrics_notFoundCounterFailureStillCompletesWaitingCallers() throws Exception {
+    RuntimeException metricsFailure = new RuntimeException("not_found 指标记录失败");
+    RecoveringCounterRegistry registry =
+        new RecoveringCounterRegistry(
+            METRIC_PREFIX + ".loads", "not_found", metricsFailure, 1, null, null);
+    TypedCache<String, TestValue> cache = metricsBuilder(registry).build();
+    AtomicInteger loadCount = new AtomicInteger();
+    CountDownLatch loading = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    Function<String, TestValue> loader =
+        key -> {
+          loadCount.incrementAndGet();
+          loading.countDown();
+          await(release, "释放返回 null 的共享加载");
+          return null;
+        };
+    ExecutorService executor = newDaemonFixedThreadPool(2);
+    try {
+      Future<TestValue> creator = executor.submit(() -> cache.get("key", loader));
+      assertTrue(loading.await(10, TimeUnit.SECONDS));
+      Future<TestValue> waiter = executor.submit(() -> cache.get("key", loader));
+      awaitMissCount(registry, 2);
+      release.countDown();
+
+      ExecutionException creatorError =
+          assertThrows(ExecutionException.class, () -> creator.get(10, TimeUnit.SECONDS));
+      assertSame(metricsFailure, creatorError.getCause(), "发起加载的调用方收到指标异常");
+      assertNull(waiter.get(10, TimeUnit.SECONDS), "指标失败时等待者仍必须拿到 null 结果");
+      assertFalse(cache.containsKey("key"));
+
+      assertNull(cache.get("key", loader), "指标恢复后的再次加载应正常返回 null");
+      assertEquals(2, loadCount.get(), "指标失败不得吞掉这次加载，后续读取重新加载");
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  void metrics_storedCounterFailureStillCompletesWaitingCallers() throws Exception {
+    RuntimeException metricsFailure = new RuntimeException("stored 指标记录失败");
+    FailingCounterRegistry registry =
+        new FailingCounterRegistry(
+            METRIC_PREFIX + ".loads", "stored", failingCounter(metricsFailure));
+    TypedCache<String, TestValue> cache = metricsBuilder(registry).build();
+    TestValue value = new TestValue(1, NOW.plusSeconds(60));
+    CountDownLatch loading = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    Function<String, TestValue> loader =
+        key -> {
+          loading.countDown();
+          await(release, "释放成功加载结果");
+          return value;
+        };
+    ExecutorService executor = newDaemonFixedThreadPool(2);
+    try {
+      Future<TestValue> creator = executor.submit(() -> cache.get("key", loader));
+      assertTrue(loading.await(10, TimeUnit.SECONDS));
+      Future<TestValue> waiter = executor.submit(() -> cache.get("key", loader));
+      awaitMissCount(registry, 2);
+      release.countDown();
+
+      ExecutionException creatorError =
+          assertThrows(ExecutionException.class, () -> creator.get(10, TimeUnit.SECONDS));
+      assertSame(metricsFailure, creatorError.getCause(), "发起加载的调用方收到指标异常");
+      assertSame(value, waiter.get(10, TimeUnit.SECONDS), "指标失败时等待者仍必须拿到加载结果");
+      assertTrue(cache.containsKey("key"), "写入已完成后指标失败不得回滚写入");
+      assertSame(value, cache.get("key", key -> value), "后续读取命中缓存");
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
   void metrics_failureHelpersHandleSelfSuppressionAndSuccessfulTimer() {
     RuntimeException failure = new RuntimeException("加载与指标同时失败");
     FailingCounterRegistry registry =
@@ -272,23 +346,104 @@ class CaffeineTypedCacheTest {
   }
 
   @Test
+  void get_loaderReturnsNullExpiresAt_waitingCallerReceivesSameSystemException() throws Exception {
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    TypedCache<String, TestValue> cache = metricsBuilder(registry).build();
+    TestValue badValue = new TestValue(1, null);
+    TestValue freshValue = new TestValue(2, NOW.plusSeconds(60));
+    AtomicInteger loadCount = new AtomicInteger();
+    CountDownLatch loading = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    Function<String, TestValue> loader =
+        key -> {
+          loadCount.incrementAndGet();
+          loading.countDown();
+          await(release, "释放返回缺少过期时刻的加载");
+          return badValue;
+        };
+    ExecutorService executor = newDaemonFixedThreadPool(2);
+    try {
+      Future<TestValue> creator = executor.submit(() -> cache.get("key", loader));
+      assertTrue(loading.await(10, TimeUnit.SECONDS));
+      Future<TestValue> waiter =
+          executor.submit(() -> cache.get("key", key -> new TestValue(3, NOW.plusSeconds(60))));
+      awaitMissCount(registry, 2);
+      release.countDown();
+
+      ExecutionException creatorError =
+          assertThrows(ExecutionException.class, () -> creator.get(10, TimeUnit.SECONDS));
+      assertTrue(
+          creatorError.getCause() instanceof SystemException,
+          "loader 返回缺少过期时刻的条目时必须抛 SystemException，实际: " + creatorError.getCause());
+      ExecutionException waiterError =
+          assertThrows(ExecutionException.class, () -> waiter.get(2, TimeUnit.SECONDS));
+      assertSame(creatorError.getCause(), waiterError.getCause(), "等待者必须收到同一个异常实例");
+      assertFalse(cache.containsKey("key"), "缺少过期时刻的值不得缓存");
+      assertSame(
+          freshValue,
+          cache.get(
+              "key",
+              key -> {
+                loadCount.incrementAndGet();
+                return freshValue;
+              }),
+          "失败后再次读取必须重新加载");
+      assertEquals(2, loadCount.get());
+      assertEquals(1.0, counter(registry, "loads", "outcome", "failed"));
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  void get_loaderSneakyThrowsCheckedException_waitingCallerStillCompletes() throws Exception {
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    TypedCache<String, TestValue> cache = metricsBuilder(registry).build();
+    Exception checkedFailure = new Exception("受检异常经偷抛逃出 loader");
+    CountDownLatch loading = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    Function<String, TestValue> loader =
+        key -> {
+          loading.countDown();
+          await(release, "释放偷抛受检异常的加载");
+          throw sneakyThrow(checkedFailure);
+        };
+    ExecutorService executor = newDaemonFixedThreadPool(2);
+    try {
+      Future<TestValue> creator = executor.submit(() -> cache.get("key", loader));
+      assertTrue(loading.await(10, TimeUnit.SECONDS));
+      Future<TestValue> waiter =
+          executor.submit(() -> cache.get("key", key -> new TestValue(1, NOW.plusSeconds(60))));
+      awaitMissCount(registry, 2);
+      release.countDown();
+
+      ExecutionException creatorError =
+          assertThrows(ExecutionException.class, () -> creator.get(10, TimeUnit.SECONDS));
+      assertSame(checkedFailure, creatorError.getCause(), "发起加载的调用方仍收到原始受检异常");
+      ExecutionException waiterError =
+          assertThrows(ExecutionException.class, () -> waiter.get(2, TimeUnit.SECONDS));
+      assertTrue(
+          waiterError.getCause() instanceof SystemException,
+          "等待者必须收到兜底 SystemException 而不是永久挂死，实际: " + waiterError.getCause());
+      assertFalse(cache.containsKey("key"));
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
   void await_rethrowsCompletionExceptionForNonRuntimeCause() throws Exception {
     TypedCache<String, TestValue> cache = validBuilder().build();
-    Class<?> flightType = Class.forName(CaffeineTypedCache.class.getName() + "$InFlight");
-    Constructor<?> constructor = flightType.getDeclaredConstructor();
-    constructor.setAccessible(true);
-    Object flight = constructor.newInstance();
-    Field resultField = flightType.getDeclaredField("result");
-    resultField.setAccessible(true);
-    @SuppressWarnings("unchecked")
-    CompletableFuture<Object> result = (CompletableFuture<Object>) resultField.get(flight);
+    CompletableFuture<Object> result = new CompletableFuture<>();
     Exception checkedFailure = new Exception("已检查异常");
     result.completeExceptionally(checkedFailure);
-    Method await = CaffeineTypedCache.class.getDeclaredMethod("await", flightType);
+    Method await = CaffeineTypedCache.class.getDeclaredMethod("await", CompletableFuture.class);
     await.setAccessible(true);
 
     InvocationTargetException thrown =
-        assertThrows(InvocationTargetException.class, () -> await.invoke(cache, flight));
+        assertThrows(InvocationTargetException.class, () -> await.invoke(cache, result));
 
     assertTrue(thrown.getCause() instanceof CompletionException);
     assertSame(checkedFailure, thrown.getCause().getCause());
@@ -793,6 +948,53 @@ class CaffeineTypedCacheTest {
   }
 
   @Test
+  void get_readDoesNotExtendExpiry_entryExpiresByTicker() {
+    AtomicLong tickerTime = new AtomicLong();
+    TypedCache<String, TestValue> cache =
+        TypedCacheBuilder.<String, TestValue>create()
+            .maximumSize(100)
+            .clock(Clock.fixed(NOW, ZoneId.of("UTC")))
+            .ticker(tickerTime::get)
+            .build();
+    TestValue value = new TestValue(1, NOW.plusSeconds(5));
+    TestValue reloaded = new TestValue(2, NOW.plusSeconds(60));
+    AtomicInteger loadCount = new AtomicInteger();
+
+    assertSame(
+        value,
+        cache.get(
+            "key",
+            key -> {
+              loadCount.incrementAndGet();
+              return value;
+            }));
+    tickerTime.set(TimeUnit.SECONDS.toNanos(1));
+    assertSame(
+        value,
+        cache.get(
+            "key",
+            key -> {
+              loadCount.incrementAndGet();
+              return new TestValue(3, NOW.plusSeconds(60));
+            }),
+        "第 1 秒读取必须命中且不重新加载");
+    assertEquals(1, loadCount.get(), "命中不得触发加载");
+
+    tickerTime.set(TimeUnit.SECONDS.toNanos(10));
+    assertFalse(cache.containsKey("key"), "读取不延长过期：第 10 秒条目必须已按过期淘汰");
+    assertSame(
+        reloaded,
+        cache.get(
+            "key",
+            key -> {
+              loadCount.incrementAndGet();
+              return reloaded;
+            }),
+        "过期淘汰后必须重新加载");
+    assertEquals(2, loadCount.get());
+  }
+
+  @Test
   void get_doesNotCacheValueAlreadyExpiredWhenLoaded() {
     TypedCache<String, TestValue> cache = validBuilder().build();
     TestValue expiredValue = new TestValue(1, NOW.minusNanos(1));
@@ -918,6 +1120,61 @@ class CaffeineTypedCacheTest {
   }
 
   @Test
+  void invalidate_duringWriteBack_waitsForWriteThenClearsEntry() throws Exception {
+    Clock clock = Clock.fixed(NOW, ZoneId.of("UTC"));
+    RecordingCache recordingCache =
+        new RecordingCache(TypedCacheBuilder.buildCache(100, clock, Ticker.systemTicker()));
+    TypedCache<String, TestValue> cache =
+        new CaffeineTypedCache<>(recordingCache, clock, Ticker.systemTicker());
+    TestValue oldValue = new TestValue(1, NOW.plusSeconds(60));
+    TestValue newValue = new TestValue(2, NOW.plusSeconds(60));
+    CountDownLatch loaded = new CountDownLatch(1);
+    CountDownLatch releaseLoader = new CountDownLatch(1);
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      Future<TestValue> loading =
+          executor.submit(
+              () ->
+                  cache.get(
+                      "key",
+                      key -> {
+                        loaded.countDown();
+                        await(releaseLoader, "释放加载结果");
+                        return oldValue;
+                      }));
+      assertTrue(loaded.await(10, TimeUnit.SECONDS));
+      recordingCache.pauseNextWrite();
+      releaseLoader.countDown();
+      assertTrue(
+          recordingCache.writeEntered.await(10, TimeUnit.SECONDS), "写入线程应已停在把值交给 Caffeine 之前");
+      Future<?> invalidating =
+          executor.submit(
+              () -> {
+                cache.invalidate("key", TestReason.RELOAD);
+                return null;
+              });
+      try {
+
+        invalidating.get(2, TimeUnit.SECONDS);
+      } catch (TimeoutException e) {
+
+      }
+      recordingCache.releaseWrite.countDown();
+      invalidating.get(10, TimeUnit.SECONDS);
+
+      assertSame(oldValue, loading.get(10, TimeUnit.SECONDS), "本次调用仍应返回加载值");
+      assertEquals(List.of(oldValue), recordingCache.putValues, "值必须已交给 Caffeine");
+      assertFalse(cache.containsKey("key"), "失效必须把刚写入的值清掉");
+      assertSame(newValue, cache.get("key", key -> newValue), "清掉后必须重新加载");
+      assertEquals(List.of(oldValue, newValue), recordingCache.putValues);
+    } finally {
+      releaseLoader.countDown();
+      recordingCache.releaseWrite.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
   void invalidate_concurrentOlderTimestampDoesNotOverwriteNewerTimestamp() throws Exception {
     AtomicLong currentTime = new AtomicLong(150L);
     CountDownLatch olderTimestampRead = new CountDownLatch(1);
@@ -969,10 +1226,9 @@ class CaffeineTypedCacheTest {
       releaseLoader.countDown();
 
       assertSame(oldValue, loading.get(10, TimeUnit.SECONDS));
-      assertEquals(1, recordingCache.mappingResults.size());
-      assertNull(recordingCache.mappingResults.get(0), "较旧失效时刻不得回退记录，映射函数必须返回 null");
+      assertTrue(recordingCache.putValues.isEmpty(), "较旧失效时刻的加载不得把旧值交给 Caffeine 缓存");
       assertSame(newValue, cache.get("key", key -> newValue));
-      assertEquals(2, recordingCache.mappingResults.size());
+      assertEquals(List.of(newValue), recordingCache.putValues, "新代次加载必须把新值交给 Caffeine 缓存");
     } finally {
       releaseOlderTimestamp.countDown();
       releaseLoader.countDown();
@@ -1042,6 +1298,82 @@ class CaffeineTypedCacheTest {
   }
 
   @Test
+  void get_oldLoadFinishingAfterInvalidation_doesNotRemoveNewInFlight() throws Exception {
+    Clock clock = Clock.fixed(NOW, ZoneId.of("UTC"));
+    RecordingCache recordingCache =
+        new RecordingCache(TypedCacheBuilder.buildCache(100, clock, Ticker.systemTicker()));
+    TypedCache<String, TestValue> cache =
+        new CaffeineTypedCache<>(recordingCache, clock, Ticker.systemTicker());
+    TestValue oldValue = new TestValue(1, NOW.plusSeconds(60));
+    TestValue newValue = new TestValue(2, NOW.plusSeconds(60));
+    TestValue thirdValue = new TestValue(3, NOW.plusSeconds(60));
+    CountDownLatch oldLoaded = new CountDownLatch(1);
+    CountDownLatch releaseOldLoader = new CountDownLatch(1);
+    CountDownLatch newLoaded = new CountDownLatch(1);
+    CountDownLatch releaseNewLoader = new CountDownLatch(1);
+    CountDownLatch thirdLoading = new CountDownLatch(1);
+    CountDownLatch releaseThirdLoader = new CountDownLatch(1);
+    AtomicInteger loadCount = new AtomicInteger();
+    ExecutorService executor = Executors.newFixedThreadPool(3);
+    try {
+      Future<TestValue> oldResult =
+          executor.submit(
+              () ->
+                  cache.get(
+                      "key",
+                      key -> {
+                        loadCount.incrementAndGet();
+                        oldLoaded.countDown();
+                        await(releaseOldLoader, "释放旧加载结果");
+                        return oldValue;
+                      }));
+      assertTrue(oldLoaded.await(10, TimeUnit.SECONDS));
+      cache.invalidateAll();
+      Future<TestValue> newResult =
+          executor.submit(
+              () ->
+                  cache.get(
+                      "key",
+                      key -> {
+                        loadCount.incrementAndGet();
+                        newLoaded.countDown();
+                        await(releaseNewLoader, "释放新加载结果");
+                        return newValue;
+                      }));
+      assertTrue(newLoaded.await(10, TimeUnit.SECONDS), "新代次加载应已在飞");
+      releaseOldLoader.countDown();
+      assertSame(oldValue, oldResult.get(10, TimeUnit.SECONDS), "旧加载结果仍返回给调用方");
+
+      recordingCache.pauseNextRead();
+      Future<TestValue> thirdResult =
+          executor.submit(
+              () ->
+                  cache.get(
+                      "key",
+                      key -> {
+                        loadCount.incrementAndGet();
+                        thirdLoading.countDown();
+                        await(releaseThirdLoader, "释放第三个调用自己的加载");
+                        return thirdValue;
+                      }));
+      assertTrue(recordingCache.readReturned.await(10, TimeUnit.SECONDS), "第三个调用应已读到空缓存");
+      recordingCache.releaseRead.countDown();
+
+      thirdLoading.await(2, TimeUnit.SECONDS);
+      releaseNewLoader.countDown();
+      assertSame(newValue, newResult.get(10, TimeUnit.SECONDS));
+      assertSame(newValue, thirdResult.get(2, TimeUnit.SECONDS), "第三个调用必须复用新代次的在飞加载");
+      assertEquals(2, loadCount.get(), "旧加载结束后不得移除新代次的在飞登记，第三个调用不得触发第三次加载");
+    } finally {
+      releaseOldLoader.countDown();
+      releaseNewLoader.countDown();
+      releaseThirdLoader.countDown();
+      recordingCache.releaseRead.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
   void invalidateIf_predicateWaitingForLoadDoesNotDeadlock() throws Exception {
     TypedCache<String, TestValue> cache = validBuilder().build();
     TestValue other = new TestValue(1, NOW.plusSeconds(60));
@@ -1074,8 +1406,7 @@ class CaffeineTypedCacheTest {
                         } catch (InterruptedException e) {
                           Thread.currentThread().interrupt();
                           throw new IllegalStateException("predicate 等待加载被中断", e);
-                        } catch (java.util.concurrent.ExecutionException
-                            | java.util.concurrent.TimeoutException e) {
+                        } catch (ExecutionException | TimeoutException e) {
                           throw new IllegalStateException("predicate 等待加载失败", e);
                         }
                         return true;
@@ -1187,6 +1518,61 @@ class CaffeineTypedCacheTest {
     assertTrue(cache.containsKey("second"));
     assertEquals(0, cache.invalidateIf((key, value) -> value.id() < 0, TestReason.RELOAD));
     assertTrue(cache.containsKey("second"));
+  }
+
+  @Test
+  void invalidateIf_entryWrittenAfterSnapshotIsNotRemoved() throws Exception {
+    AtomicReference<Instant> currentTime = new AtomicReference<>(NOW);
+    AtomicLong tickerTime = new AtomicLong(100L);
+    Clock clock = mutableClock(currentTime);
+    RecordingCache recordingCache =
+        new RecordingCache(TypedCacheBuilder.buildCache(100, clock, tickerTime::get));
+    TypedCache<String, TestValue> cache =
+        new CaffeineTypedCache<>(recordingCache, clock, tickerTime::get);
+    AtomicInteger loadCount = new AtomicInteger();
+    TestValue oldValue = new TestValue(1, NOW.plusSeconds(5));
+    TestValue newValue = new TestValue(2, NOW.plusSeconds(60));
+    cache.get(
+        "key",
+        key -> {
+          loadCount.incrementAndGet();
+          return oldValue;
+        });
+    currentTime.set(NOW.plusSeconds(6));
+    CountDownLatch predicateEntered = new CountDownLatch(1);
+    CountDownLatch releasePredicate = new CountDownLatch(1);
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      Future<Integer> invalidating =
+          executor.submit(
+              () ->
+                  cache.invalidateIf(
+                      (key, value) -> {
+                        predicateEntered.countDown();
+                        await(releasePredicate, "释放 predicate");
+                        return "key".equals(key);
+                      },
+                      TestReason.RELOAD));
+      assertTrue(predicateEntered.await(10, TimeUnit.SECONDS), "predicate 应已拿到失效时刻的快照并暂停");
+      tickerTime.set(200L);
+      assertSame(
+          newValue,
+          cache.get(
+              "key",
+              key -> {
+                loadCount.incrementAndGet();
+                return newValue;
+              }),
+          "predicate 执行期间开始的加载晚于失效时刻，应写入新值");
+      releasePredicate.countDown();
+
+      assertEquals(0, invalidating.get(10, TimeUnit.SECONDS), "快照值已被新值替换，条件删除不得命中");
+      assertSame(newValue, cache.get("key", key -> newValue), "predicate 返回 true 后快照后写入的新值必须保留");
+      assertEquals(2, loadCount.get(), "保留的新值必须命中缓存，不得重新加载");
+    } finally {
+      releasePredicate.countDown();
+      executor.shutdownNow();
+    }
   }
 
   @Test
@@ -1364,8 +1750,7 @@ class CaffeineTypedCacheTest {
       release.countDown();
 
       assertSame(oldValue, result.get(10, TimeUnit.SECONDS), "本次调用仍应返回旧值");
-      assertEquals(1, recordingCache.mappingResults.size(), "旧值必须经过缓存映射函数");
-      assertNull(recordingCache.mappingResults.get(0), "失效前启动的加载不得把旧值交给 Caffeine 缓存");
+      assertTrue(recordingCache.putValues.isEmpty(), "失效前启动的加载不得把旧值交给 Caffeine 缓存");
       assertSame(
           newValue,
           cache.get(
@@ -1454,12 +1839,20 @@ class CaffeineTypedCacheTest {
     }
   }
 
+  @SuppressWarnings("unchecked")
+  private static <E extends Throwable> E sneakyThrow(Throwable failure) throws E {
+    throw (E) failure;
+  }
+
   private static final class RecordingCache implements Cache<String, TestValue> {
     private final Cache<String, TestValue> delegate;
-    private final List<TestValue> mappingResults = new CopyOnWriteArrayList<>();
+    private final List<TestValue> putValues = new CopyOnWriteArrayList<>();
     private final AtomicBoolean pauseNextRead = new AtomicBoolean();
     private final CountDownLatch readReturned = new CountDownLatch(1);
     private final CountDownLatch releaseRead = new CountDownLatch(1);
+    private final AtomicBoolean pauseNextWrite = new AtomicBoolean();
+    private final CountDownLatch writeEntered = new CountDownLatch(1);
+    private final CountDownLatch releaseWrite = new CountDownLatch(1);
     private final AtomicReference<RuntimeException> writeFailure = new AtomicReference<>();
     private final AtomicReference<RuntimeException> invalidationFailure = new AtomicReference<>();
     private final AtomicReference<RuntimeException> invalidateAllFailure = new AtomicReference<>();
@@ -1470,6 +1863,10 @@ class CaffeineTypedCacheTest {
 
     private void pauseNextRead() {
       pauseNextRead.set(true);
+    }
+
+    private void pauseNextWrite() {
+      pauseNextWrite.set(true);
     }
 
     private void failNextWrite(RuntimeException failure) {
@@ -1487,17 +1884,7 @@ class CaffeineTypedCacheTest {
     @Override
     public TestValue get(
         String key, Function<? super String, ? extends TestValue> mappingFunction) {
-      return delegate.get(
-          key,
-          k -> {
-            TestValue value = mappingFunction.apply(k);
-            mappingResults.add(value);
-            RuntimeException failure = writeFailure.getAndSet(null);
-            if (value != null && failure != null) {
-              throw failure;
-            }
-            return value;
-          });
+      return delegate.get(key, mappingFunction);
     }
 
     @Override
@@ -1526,6 +1913,15 @@ class CaffeineTypedCacheTest {
 
     @Override
     public void put(String key, TestValue value) {
+      if (pauseNextWrite.compareAndSet(true, false)) {
+        writeEntered.countDown();
+        await(releaseWrite, "恢复暂停的缓存写入");
+      }
+      putValues.add(value);
+      RuntimeException failure = writeFailure.getAndSet(null);
+      if (value != null && failure != null) {
+        throw failure;
+      }
       delegate.put(key, value);
     }
 
