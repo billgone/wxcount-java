@@ -10,6 +10,7 @@ import com.github.benmanes.caffeine.cache.Ticker;
 import com.wxcount.common.cache.ExpiringCacheValue;
 import com.wxcount.common.cache.TypedCache;
 import com.wxcount.common.error.SystemErrorCode;
+import com.wxcount.common.exception.BadRequestException;
 import com.wxcount.common.exception.SystemException;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
@@ -20,6 +21,7 @@ public final class TypedCacheBuilder<K, V extends ExpiringCacheValue> {
   private Long maximumSize;
   private Clock clock;
   private Ticker ticker;
+  private boolean metricsEnabled;
   private String metricPrefix;
   private MeterRegistry meterRegistry;
   private Class<? extends Enum<?>> invalidationReasonType;
@@ -49,6 +51,7 @@ public final class TypedCacheBuilder<K, V extends ExpiringCacheValue> {
       String metricPrefix,
       MeterRegistry registry,
       Class<? extends Enum<?>> invalidationReasonType) {
+    this.metricsEnabled = true;
     this.metricPrefix = metricPrefix;
     this.meterRegistry = registry;
     this.invalidationReasonType = invalidationReasonType;
@@ -64,6 +67,18 @@ public final class TypedCacheBuilder<K, V extends ExpiringCacheValue> {
     }
     if (ticker == null) {
       throw new SystemException(SystemErrorCode.ILLEGAL_STATE, "ticker 必须设置");
+    }
+    if (metricsEnabled) {
+
+      if (metricPrefix == null) {
+        throw new BadRequestException(SystemErrorCode.INVALID_ARGUMENT, "metricPrefix 不能为 null");
+      }
+      if (metricPrefix.isBlank()) {
+        throw new BadRequestException(SystemErrorCode.INVALID_ARGUMENT, "metricPrefix 不能为空白");
+      }
+      if (meterRegistry == null) {
+        throw new BadRequestException(SystemErrorCode.INVALID_ARGUMENT, "启用指标时 registry 不能为 null");
+      }
     }
     Cache<K, V> cache = buildCache(maximumSize, clock, ticker);
     CacheMetrics metrics =
