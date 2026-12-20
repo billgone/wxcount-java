@@ -19,8 +19,6 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 final class CacheMetrics {
-  private final MeterRegistry registry;
-  private final String metricPrefix;
   private final Class<? extends Enum<?>> invalidationReasonType;
 
   private final Counter hitRequestCounter;
@@ -69,8 +67,6 @@ final class CacheMetrics {
       MeterRegistry registry,
       Class<? extends Enum<?>> invalidationReasonType) {
     Enum<?>[] reasons = validateInvalidationReasonType(invalidationReasonType);
-    this.registry = registry;
-    this.metricPrefix = metricPrefix;
     this.invalidationReasonType = invalidationReasonType;
 
     this.hitRequestCounter = registry.counter(metricPrefix + ".requests", "result", "hit");
@@ -108,8 +104,8 @@ final class CacheMetrics {
   }
 
   void recordLoad(String outcome, long startedNanos) {
-    loadCounter(outcome).increment();
-    loadTimer(outcome).record(Duration.ofNanos(System.nanoTime() - startedNanos));
+    loadCounters.get(outcome).increment();
+    loadTimers.get(outcome).record(Duration.ofNanos(System.nanoTime() - startedNanos));
   }
 
   void recordLoadAfterFailure(Throwable failure, long startedNanos) {
@@ -153,15 +149,5 @@ final class CacheMetrics {
 
   void recordInvalidation(Enum<?> reason) {
     invalidationCounters.get(reason.name().toLowerCase(Locale.ROOT)).increment();
-  }
-
-  private Counter loadCounter(String outcome) {
-    return loadCounters.computeIfAbsent(
-        outcome, key -> registry.counter(metricPrefix + ".loads", "outcome", key));
-  }
-
-  private Timer loadTimer(String outcome) {
-    return loadTimers.computeIfAbsent(
-        outcome, key -> registry.timer(metricPrefix + ".load.latency", "outcome", key));
   }
 }
