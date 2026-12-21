@@ -6,6 +6,7 @@ package com.wxcount.framework.it.support;
 
 import com.wxcount.common.exception.BadRequestException;
 import com.wxcount.common.exception.InternalErrorException;
+import com.wxcount.kailash.client.Credentials;
 import com.wxcount.kailash.client.test.KailashSlot;
 import com.wxcount.kailash.client.test.KailashSlotExtension;
 import com.wxcount.kailash.plugin.pg.PgSlotSpec;
@@ -105,6 +106,12 @@ class GroupBootstrapStaticsTest {
   }
 
   @Test
+  @DisplayName("kailashCredentials：kind=password（用户名密码仅用于登录换 token）")
+  void kailashCredentials_usesPasswordKind() {
+    assertThat(GroupBootstrap.kailashCredentials().kind()).isEqualTo("password");
+  }
+
+  @Test
   @DisplayName("resolveKailashBaseUrl：host/port 任一缺失或空白 → InternalErrorException，消息含补配指引")
   void resolveKailashBaseUrl_missing_throws() {
     assertThatThrownBy(() -> GroupBootstrap.resolveKailashBaseUrl(null, "48080"))
@@ -150,7 +157,7 @@ class GroupBootstrapStaticsTest {
           .when(
               () ->
                   KailashSlotExtension.forSpec(
-                      anyString(), any(SlotSpec.class), anyBoolean(), anyString(), anyString()))
+                      anyString(), any(SlotSpec.class), anyBoolean(), any(Credentials.class)))
           .thenReturn(pgExt);
 
       assertThatThrownBy(() -> GroupBootstrap.bootstrap((name, supplier) -> {}, spec, "tenant-"))
@@ -222,7 +229,7 @@ class GroupBootstrapStaticsTest {
           .when(
               () ->
                   KailashSlotExtension.forSpecWithoutSnapshot(
-                      anyString(), any(SlotSpec.class), anyString(), anyString()))
+                      anyString(), any(SlotSpec.class), any(Credentials.class)))
           .thenReturn(ext);
 
       assertThat(GroupBootstrap.pgExtension("ut_pg_ext")).isSameAs(ext);
@@ -231,7 +238,7 @@ class GroupBootstrapStaticsTest {
       kailash.verify(
           () ->
               KailashSlotExtension.forSpecWithoutSnapshot(
-                  anyString(), specCaptor.capture(), anyString(), anyString()));
+                  anyString(), specCaptor.capture(), any(Credentials.class)));
       PgSlotSpec spec = (PgSlotSpec) specCaptor.getValue();
       assertThat(spec.category()).isEqualTo("postgresql");
       assertThat(spec.schemaSuffix()).isEqualTo("ut_pg_ext");

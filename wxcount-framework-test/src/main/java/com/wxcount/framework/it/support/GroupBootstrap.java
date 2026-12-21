@@ -7,6 +7,7 @@ package com.wxcount.framework.it.support;
 import com.wxcount.common.error.SystemErrorCode;
 import com.wxcount.common.exception.BadRequestException;
 import com.wxcount.common.exception.InternalErrorException;
+import com.wxcount.kailash.client.Credentials;
 import com.wxcount.kailash.client.test.KailashSlot;
 import com.wxcount.kailash.client.test.KailashSlotExtension;
 import com.wxcount.kailash.plugin.pg.PgSeedSpec;
@@ -82,12 +83,12 @@ public final class GroupBootstrap {
 
   public static KailashSlotExtension pgExtension(String schemaSuffix) {
     return KailashSlotExtension.forSpecWithoutSnapshot(
-        KAILASH_BASE_URL, pgSpec(schemaSuffix, true), KAILASH_AUTH_USER, KAILASH_AUTH_PASSWORD);
+        KAILASH_BASE_URL, pgSpec(schemaSuffix, true), kailashCredentials());
   }
 
   public static KailashSlotExtension rabbitExtension(String vhostSuffix) {
     return KailashSlotExtension.forSpecWithoutSnapshot(
-        KAILASH_BASE_URL, rabbitSpec(vhostSuffix), KAILASH_AUTH_USER, KAILASH_AUTH_PASSWORD);
+        KAILASH_BASE_URL, rabbitSpec(vhostSuffix), kailashCredentials());
   }
 
   public static String rabbitUri(KailashSlotExtension slot) {
@@ -129,6 +130,10 @@ public final class GroupBootstrap {
     return password;
   }
 
+  public static Credentials kailashCredentials() {
+    return Credentials.password(KAILASH_AUTH_USER, KAILASH_AUTH_PASSWORD);
+  }
+
   private static final Map<String, KailashSlot> SLOTS = new ConcurrentHashMap<>();
 
   private GroupBootstrap() {}
@@ -164,8 +169,7 @@ public final class GroupBootstrap {
             KAILASH_BASE_URL,
             pgSpec(spec.groupName() + "_it_" + suffix, true),
             false,
-            KAILASH_AUTH_USER,
-            KAILASH_AUTH_PASSWORD);
+            kailashCredentials());
     pgSlot.acquireNow();
 
     KailashSlot pg = pgSlot.slot();
@@ -178,8 +182,7 @@ public final class GroupBootstrap {
     KailashSlotExtension redisSlot = null;
     if (spec.redis()) {
       redisSlot =
-          KailashSlotExtension.forSpec(
-              KAILASH_BASE_URL, redisSpec(), false, KAILASH_AUTH_USER, KAILASH_AUTH_PASSWORD);
+          KailashSlotExtension.forSpec(KAILASH_BASE_URL, redisSpec(), false, kailashCredentials());
       redisSlot.acquireNow();
       KailashSlot redis = redisSlot.slot();
       redisSlotId = redis.slot().slotId();
