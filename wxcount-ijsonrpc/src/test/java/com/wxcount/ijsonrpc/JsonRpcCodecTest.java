@@ -55,6 +55,38 @@ class JsonRpcCodecTest {
   }
 
   @Test
+  void streamingHeaderRejectsBlankNonScalarMembersAndTrailingObject() {
+
+    assertThatThrownBy(() -> codec.parseOversizedHeader("   "))
+        .isInstanceOf(JsonRpcException.class)
+        .satisfies(
+            e ->
+                assertThat(((JsonRpcException) e).rpcError().message()).isEqualTo("empty message"));
+
+    assertThatThrownBy(() -> codec.parseOversizedHeader("{\"method\":{},\"id\":1}"))
+        .isInstanceOf(JsonRpcException.class)
+        .hasMessageContaining("method must be a scalar");
+    assertThatThrownBy(() -> codec.parseOversizedHeader("{\"jsonrpc\":[],\"method\":\"x\"}"))
+        .isInstanceOf(JsonRpcException.class)
+        .hasMessageContaining("jsonrpc must be a scalar");
+
+    assertThatThrownBy(() -> codec.parseOversizedHeader("{\"id\":1} {\"id\":2}"))
+        .isInstanceOf(JsonRpcException.class)
+        .hasMessageContaining("trailing content");
+  }
+
+  @Test
+  void decodeRequestRejectsNonObjectJsonViaTreePath() {
+
+    assertThatThrownBy(() -> codec.decodeRequest("[1,2,3]"))
+        .isInstanceOf(JsonRpcException.class)
+        .satisfies(
+            e ->
+                assertThat(((JsonRpcException) e).rpcError().code())
+                    .isEqualTo(JsonRpcError.PARSE_ERROR));
+  }
+
+  @Test
   void roundTripsCallRequest() {
     JsonRpcRequest req = JsonRpcRequest.call("slot.acquire", Map.of("category", "pg"), 7L);
     JsonRpcRequest back = codec.decodeRequest(codec.encodeRequest(req));

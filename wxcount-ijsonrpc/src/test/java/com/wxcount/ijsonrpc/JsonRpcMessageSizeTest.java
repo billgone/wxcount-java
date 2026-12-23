@@ -901,6 +901,25 @@ class JsonRpcMessageSizeTest {
   }
 
   @Test
+  void summarizeClassifiesExceptionFamiliesWithoutEchoingMessages() {
+    assertThat(
+            JsonRpcServerHandler.summarize(
+                new JsonRpcException(
+                    IjsonrpcErrorCode.PROTOCOL_VIOLATION, "secret-detail-should-not-appear")))
+        .isEqualTo("JsonRpcException:protocol-error")
+        .doesNotContain("secret-detail");
+    assertThat(JsonRpcServerHandler.summarize(new java.io.IOException("pipe broken")))
+        .isEqualTo("IOException:io-error")
+        .doesNotContain("pipe");
+    assertThat(JsonRpcServerHandler.summarize(new IllegalArgumentException("bad arg")))
+        .isEqualTo("IllegalArgumentException:invalid-input")
+        .doesNotContain("bad arg");
+    assertThat(JsonRpcServerHandler.summarize(new IllegalStateException("boom")))
+        .isEqualTo("IllegalStateException:processing-error")
+        .doesNotContain("boom");
+  }
+
+  @Test
   void maliciousPayloadTokenNeverAppearsInServerOrClientOversizedLogs() throws Exception {
     String token = "payload-secret-token-DO-NOT-LOG";
     Logger serverLogger = (Logger) LoggerFactory.getLogger(JsonRpcServer.class);
