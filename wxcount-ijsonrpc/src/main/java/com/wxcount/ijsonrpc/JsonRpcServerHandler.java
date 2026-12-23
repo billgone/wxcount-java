@@ -56,20 +56,47 @@ public class JsonRpcServerHandler extends TextWebSocketHandler {
 
       log.warn(
           "[ijsonrpc-server] inbound message failed, method={}, length={}, err={}",
-          method,
+          brief(method),
           payload.length(),
           summarize(e));
     }
   }
 
   static String summarize(Exception e) {
-    String message = e.getMessage();
-    if (message == null || message.isBlank()) {
-      return e.getClass().getSimpleName();
+    String reason;
+    if (e instanceof JsonRpcException) {
+      reason = "protocol-error";
+    } else if (e instanceof java.io.IOException) {
+      reason = "io-error";
+    } else if (e instanceof IllegalArgumentException) {
+      reason = "invalid-input";
+    } else {
+      reason = "processing-error";
     }
-    return message.length() <= 200
-        ? message
-        : message.substring(0, 200) + "...(" + message.length() + " chars)";
+    return e.getClass().getSimpleName() + ":" + reason;
+  }
+
+  static String brief(String method) {
+    if (method == null || method.isEmpty()) {
+      return method;
+    }
+    StringBuilder cleaned = new StringBuilder(Math.min(method.length(), 200));
+    int offset = 0;
+    while (offset < method.length() && cleaned.length() < 200) {
+      int codePoint = method.codePointAt(offset);
+      offset += Character.charCount(codePoint);
+      boolean control =
+          codePoint <= 0x1f
+              || (codePoint >= 0x7f && codePoint <= 0x9f)
+              || codePoint == 0x2028
+              || codePoint == 0x2029;
+      if (control) {
+        cleaned.append("\\u").append(String.format("%04X", codePoint));
+      } else {
+        cleaned.appendCodePoint(codePoint);
+      }
+    }
+    return cleaned.toString();
   }
 
   private void routeNotify(String key, WebSocketSession session, JsonRpcRequest request) {
@@ -77,7 +104,7 @@ public class JsonRpcServerHandler extends TextWebSocketHandler {
       log.warn(
           "[ijsonrpc-server] unexpected call request from client, key={}, method={}",
           key,
-          request.method());
+          brief(request.method()));
       return;
     }
     if ("_ping".equals(request.method())) {
@@ -89,7 +116,7 @@ public class JsonRpcServerHandler extends TextWebSocketHandler {
         log.debug(
             "[ijsonrpc-server] notify of superseded/unknown connection dropped, key={}, method={}",
             key,
-            request.method());
+            brief(request.method()));
       }
       return;
     }
@@ -98,11 +125,11 @@ public class JsonRpcServerHandler extends TextWebSocketHandler {
       log.warn(
           "[ijsonrpc-server] notify dropped (no listener registered), key={}, method={}",
           key,
-          request.method());
+          brief(request.method()));
       return;
     }
     if (log.isDebugEnabled()) {
-      log.debug("[ijsonrpc-server] notify routed, key={}, method={}", key, request.method());
+      log.debug("[ijsonrpc-server] notify routed, key={}, method={}", key, brief(request.method()));
     }
     listener.accept(key, request);
   }

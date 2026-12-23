@@ -687,11 +687,11 @@ class JsonRpcServerTest {
   }
 
   @Test
-  void summarizeFallsBackToExceptionClassNameWhenMessageMissing() {
-    assertThat(JsonRpcServerHandler.summarize(new NullPointerException()))
-        .isEqualTo("NullPointerException");
+  void summarizeNeverReadsExceptionMessage() {
+    assertThat(JsonRpcServerHandler.summarize(new NullPointerException("secret-token")))
+        .isEqualTo("NullPointerException:processing-error");
     assertThat(JsonRpcServerHandler.summarize(new IllegalStateException(" ")))
-        .isEqualTo("IllegalStateException");
+        .isEqualTo("IllegalStateException:processing-error");
   }
 
   @Test

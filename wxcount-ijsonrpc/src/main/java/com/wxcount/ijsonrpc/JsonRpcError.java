@@ -5,6 +5,7 @@
 package com.wxcount.ijsonrpc;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -26,14 +27,22 @@ public record JsonRpcError(int code, String message, Object data) {
     return new JsonRpcError(
         REQUEST_TOO_LARGE,
         "request message too large: bytes=" + bytes + ", limit=" + limit,
-        Map.of("bytes", bytes, "limit", limit));
+        oversizedData(bytes, limit));
   }
 
   public static JsonRpcError responseTooLarge(long bytes, long limit) {
     return new JsonRpcError(
         RESPONSE_TOO_LARGE,
         "response message too large: bytes=" + bytes + ", limit=" + limit,
-        Map.of("bytes", bytes, "limit", limit));
+        oversizedData(bytes, limit));
+  }
+
+  @SuppressWarnings("PMD.UseConcurrentHashMap")
+  private static Map<String, Long> oversizedData(long bytes, long limit) {
+    Map<String, Long> data = new LinkedHashMap<>();
+    data.put("bytes", bytes);
+    data.put("limit", limit);
+    return data;
   }
 
   public static JsonRpcError methodNotFound(String method) {

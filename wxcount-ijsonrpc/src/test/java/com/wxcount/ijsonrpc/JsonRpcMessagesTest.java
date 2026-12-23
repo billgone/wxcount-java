@@ -5,6 +5,7 @@
 package com.wxcount.ijsonrpc;
 
 import com.wxcount.common.error.ErrorCodeRegistry;
+import com.wxcount.common.json.JacksonHelper;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
@@ -101,5 +102,49 @@ class JsonRpcMessagesTest {
         .isEqualTo("ijsonrpc.protocol_violation");
     assertThat(IjsonrpcErrorCode.PROTOCOL_VIOLATION.httpStatus()).isEqualTo(500);
     assertThat(ErrorCodeRegistry.isRegistered("IJRPC-6006")).isTrue();
+  }
+
+  @Test
+  void messageTooLargeCodeIsRegisteredWithModulePrefix() {
+
+    assertThat(IjsonrpcErrorCode.MESSAGE_TOO_LARGE.sequence()).isEqualTo(6007);
+    assertThat(IjsonrpcErrorCode.MESSAGE_TOO_LARGE.code()).isEqualTo("IJRPC-6007");
+    assertThat(IjsonrpcErrorCode.MESSAGE_TOO_LARGE.messageKey())
+        .isEqualTo("ijsonrpc.message_too_large");
+    assertThat(IjsonrpcErrorCode.MESSAGE_TOO_LARGE.httpStatus()).isEqualTo(500);
+    assertThat(ErrorCodeRegistry.isRegistered("IJRPC-6007")).isTrue();
+  }
+
+  @Test
+  void responseTooLargeCodeIsRegisteredWithModulePrefix() {
+
+    assertThat(IjsonrpcErrorCode.RESPONSE_TOO_LARGE.sequence()).isEqualTo(6008);
+    assertThat(IjsonrpcErrorCode.RESPONSE_TOO_LARGE.code()).isEqualTo("IJRPC-6008");
+    assertThat(IjsonrpcErrorCode.RESPONSE_TOO_LARGE.messageKey())
+        .isEqualTo("ijsonrpc.response_too_large");
+    assertThat(IjsonrpcErrorCode.RESPONSE_TOO_LARGE.httpStatus()).isEqualTo(502);
+    assertThat(ErrorCodeRegistry.isRegistered("IJRPC-6008")).isTrue();
+  }
+
+  @Test
+  void jsonRpcOversizedErrorCodesPinWireValues() {
+
+    assertThat(JsonRpcError.RESPONSE_TOO_LARGE).isEqualTo(-32001);
+    assertThat(JsonRpcError.REQUEST_TOO_LARGE).isEqualTo(-32002);
+  }
+
+  @Test
+  void oversizedErrorDataCarriesBytesThenLimitInStableOrder() {
+
+    JsonRpcError request = JsonRpcError.requestTooLarge(1200, 1024);
+    assertThat(request.message()).isEqualTo("request message too large: bytes=1200, limit=1024");
+    JsonRpcError response = JsonRpcError.responseTooLarge(1200, 1024);
+    assertThat(response.message()).isEqualTo("response message too large: bytes=1200, limit=1024");
+
+    String wire =
+        new JsonRpcCodec(JacksonHelper.DEFAULT)
+            .encodeResponse(JsonRpcResponse.failure(1L, response));
+    assertThat(wire.indexOf("\"bytes\"")).isLessThan(wire.indexOf("\"limit\""));
+    assertThat(wire).contains("\"code\":-32001");
   }
 }

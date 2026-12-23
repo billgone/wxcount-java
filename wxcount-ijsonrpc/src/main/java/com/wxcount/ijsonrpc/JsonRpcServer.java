@@ -89,11 +89,14 @@ public class JsonRpcServer {
           SystemErrorCode.INVALID_ARGUMENT,
           "correlationGrace must not be null or negative: " + correlationGrace);
     }
-    if (maxMessageBytes < JsonRpcMessageLimits.MIN_MAX_MESSAGE_BYTES) {
+    if (maxMessageBytes < JsonRpcMessageLimits.LOWEST_ALLOWED_MAX_MESSAGE_BYTES
+        || maxMessageBytes > JsonRpcMessageLimits.HIGHEST_ALLOWED_MAX_MESSAGE_BYTES) {
       throw new BadRequestException(
           SystemErrorCode.INVALID_ARGUMENT,
-          "maxMessageBytes must be at least "
-              + JsonRpcMessageLimits.MIN_MAX_MESSAGE_BYTES
+          "maxMessageBytes must be between "
+              + JsonRpcMessageLimits.LOWEST_ALLOWED_MAX_MESSAGE_BYTES
+              + " and "
+              + JsonRpcMessageLimits.HIGHEST_ALLOWED_MAX_MESSAGE_BYTES
               + ": "
               + maxMessageBytes);
     }
@@ -113,55 +116,85 @@ public class JsonRpcServer {
     return codec;
   }
 
-  int maxMessageBytes() {
+  public int maxMessageBytes() {
     return maxMessageBytes;
+  }
+
+  public long invokeSize(String method, Object params) {
+    return JsonRpcMessageLimits.utf8Length(
+        codec.encodeRequest(JsonRpcRequest.call(method, params, Long.MAX_VALUE)));
+  }
+
+  public boolean canInvoke(String method, Object params) {
+    return invokeSize(method, params) <= maxMessageBytes;
   }
 
   void handleOversizedInbound(String key, WebSocketSession session, String payload) {
     long bytes = JsonRpcMessageLimits.utf8Length(payload);
     JsonRpcConnection conn = connections.get(key);
-    if (conn == null || !conn.ownsSession(session)) {
-      log.warn(
-          "[ijsonrpc-server] oversized inbound frame dropped (unknown/superseded connection), key={}, bytes={}, limit={}",
-          key,
-          bytes,
-          maxMessageBytes);
-      return;
-    }
+    boolean ownsSession = conn != null && conn.ownsSession(session);
     try {
-      if (codec.isResponse(payload)) {
-        JsonRpcResponse response = codec.decodeResponse(payload);
-        if (response.id() != null
+      JsonRpcCodec.OversizedHeader header = codec.parseOversizedHeader(payload);
+      Long id = header.id();
+      if (header.response()) {
+        if (!ownsSession) {
+          log.warn(
+              "[ijsonrpc-server] oversized inbound response dropped (unknown/superseded connection), key={}, id={}, bytes={}, limit={}",
+              key,
+              id,
+              bytes,
+              maxMessageBytes);
+          notifyLateResult(
+              key,
+              null,
+              JsonRpcResponse.failure(id, JsonRpcError.responseTooLarge(bytes, maxMessageBytes)));
+          return;
+        }
+        if (id != null
             && conn.pending()
                 .fail(
-                    response.id(),
+                    id,
                     new JsonRpcException(
                         IjsonrpcErrorCode.RESPONSE_TOO_LARGE,
                         "inbound response too large: bytes=" + bytes + ", limit=" + maxMessageBytes,
                         bytes,
                         maxMessageBytes))) {
-          conn.correlations().remove(response.id());
+          conn.correlations().remove(id);
           log.warn(
               "[ijsonrpc-server] oversized inbound response rejected, key={}, id={}, bytes={}, limit={}",
               key,
-              response.id(),
+              id,
               bytes,
               maxMessageBytes);
           return;
         }
+        String correlation = id != null ? conn.correlations().remove(id) : null;
         log.warn(
             "[ijsonrpc-server] oversized inbound response dropped (no pending), key={}, id={}, bytes={}, limit={}",
             key,
-            response.id(),
+            id,
+            bytes,
+            maxMessageBytes);
+        notifyLateResult(
+            key,
+            correlation,
+            JsonRpcResponse.failure(id, JsonRpcError.responseTooLarge(bytes, maxMessageBytes)));
+        return;
+      }
+      String method = header.method();
+      if (!ownsSession) {
+        log.warn(
+            "[ijsonrpc-server] oversized inbound frame dropped (unknown/superseded connection), key={}, method={}, bytes={}, limit={}",
+            key,
+            JsonRpcServerHandler.brief(method),
             bytes,
             maxMessageBytes);
         return;
       }
-      JsonRpcRequest request = codec.decodeRequest(payload);
       log.warn(
           "[ijsonrpc-server] oversized inbound request/notify dropped, key={}, method={}, bytes={}, limit={}",
           key,
-          request.method(),
+          JsonRpcServerHandler.brief(method),
           bytes,
           maxMessageBytes);
     } catch (Exception e) {

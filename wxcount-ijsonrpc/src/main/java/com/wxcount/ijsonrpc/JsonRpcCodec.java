@@ -7,6 +7,8 @@ package com.wxcount.ijsonrpc;
 import com.wxcount.common.json.Jackson;
 import com.wxcount.common.misc.StringHelper;
 import tools.jackson.core.JacksonException;
+import tools.jackson.core.JsonParser;
+import tools.jackson.core.JsonToken;
 import tools.jackson.databind.JsonNode;
 
 public class JsonRpcCodec {
@@ -22,7 +24,17 @@ public class JsonRpcCodec {
   }
 
   public JsonRpcRequest decodeRequest(String json) {
-    JsonRpcRequest req = decode(json, JsonRpcRequest.class, "request");
+    return decodeRequest(readTree(json, "request"));
+  }
+
+  JsonRpcRequest decodeRequest(JsonNode node) {
+    JsonRpcRequest req;
+    try {
+      req = jackson.objectMapper().treeToValue(node, JsonRpcRequest.class);
+    } catch (JacksonException e) {
+      throw new JsonRpcException(
+          new JsonRpcError(JsonRpcError.PARSE_ERROR, "parse error: " + e.getMessage(), null));
+    }
     if (req.method() == null) {
       throw invalidRequest("request missing method member");
     }
@@ -37,7 +49,10 @@ public class JsonRpcCodec {
   }
 
   public JsonRpcResponse decodeResponse(String json) {
-    JsonNode node = readTree(json, "response");
+    return decodeResponse(readTree(json, "response"));
+  }
+
+  JsonRpcResponse decodeResponse(JsonNode node) {
     if (node.has("result") && node.has("error")) {
       throw invalidRequest("response has both result and error members");
     }
@@ -58,15 +73,76 @@ public class JsonRpcCodec {
     return node.has("result") || node.has("error");
   }
 
-  private <T> T decode(String json, Class<T> type, String kind) {
+  record OversizedHeader(String method, Long id, boolean response) {}
+
+  OversizedHeader parseOversizedHeader(String json) {
     if (StringHelper.isBlank(json)) {
-      throw new JsonRpcException(new JsonRpcError(JsonRpcError.PARSE_ERROR, "empty " + kind, null));
+      throw new JsonRpcException(new JsonRpcError(JsonRpcError.PARSE_ERROR, "empty message", null));
     }
-    try {
-      return jackson.objectMapper().readValue(json, type);
+    try (JsonParser parser = jackson.objectMapper().createParser(json)) {
+      if (parser.nextToken() != JsonToken.START_OBJECT) {
+        throw invalidRequest("message must be a JSON object");
+      }
+      boolean hasMethod = false;
+      boolean hasVersion = false;
+      boolean hasResult = false;
+      boolean hasError = false;
+      String method = null;
+      Long id = null;
+      String version = null;
+      while (parser.nextToken() == JsonToken.PROPERTY_NAME) {
+        String name = parser.currentName();
+        JsonToken valueToken = parser.nextToken();
+        switch (name) {
+          case "method" -> {
+            hasMethod = true;
+            if (!valueToken.isScalarValue()) {
+              throw invalidRequest("method must be a scalar");
+            }
+            method = parser.getValueAsString();
+            if (method == null) {
+              throw invalidRequest("method must not be null");
+            }
+          }
+          case "id" -> {
+            if (valueToken != JsonToken.VALUE_NULL) {
+              if (!valueToken.isScalarValue()) {
+                throw invalidRequest("id must be a scalar");
+              }
+              id = parser.getLongValue();
+            }
+          }
+          case "jsonrpc" -> {
+            hasVersion = true;
+            if (!valueToken.isScalarValue()) {
+              throw invalidRequest("jsonrpc must be a scalar");
+            }
+            version = parser.getValueAsString();
+          }
+          case "result" -> {
+            hasResult = true;
+          }
+          case "error" -> {
+            hasError = true;
+          }
+          default -> {
+
+          }
+        }
+        parser.skipChildren();
+      }
+      if (parser.currentToken() != JsonToken.END_OBJECT || parser.nextToken() != null) {
+        throw invalidRequest("trailing content after message");
+      }
+      if (hasResult && hasError) {
+        throw invalidRequest("response has both result and error members");
+      }
+      if (hasVersion && !JsonRpcRequest.V2_0.equals(version)) {
+        throw invalidRequest("unsupported jsonrpc version");
+      }
+      return new OversizedHeader(method, id, !hasMethod);
     } catch (JacksonException e) {
-      throw new JsonRpcException(
-          new JsonRpcError(JsonRpcError.PARSE_ERROR, "parse error: " + e.getMessage(), null));
+      throw new JsonRpcException(new JsonRpcError(JsonRpcError.PARSE_ERROR, "parse error", null));
     }
   }
 

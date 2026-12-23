@@ -149,11 +149,14 @@ public class JsonRpcClient {
       int maxMessageBytes,
       WebSocketClient webSocketClient,
       long connectTimeoutMs) {
-    if (maxMessageBytes < JsonRpcMessageLimits.MIN_MAX_MESSAGE_BYTES) {
+    if (maxMessageBytes < JsonRpcMessageLimits.LOWEST_ALLOWED_MAX_MESSAGE_BYTES
+        || maxMessageBytes > JsonRpcMessageLimits.HIGHEST_ALLOWED_MAX_MESSAGE_BYTES) {
       throw new BadRequestException(
           SystemErrorCode.INVALID_ARGUMENT,
-          "maxMessageBytes must be at least "
-              + JsonRpcMessageLimits.MIN_MAX_MESSAGE_BYTES
+          "maxMessageBytes must be between "
+              + JsonRpcMessageLimits.LOWEST_ALLOWED_MAX_MESSAGE_BYTES
+              + " and "
+              + JsonRpcMessageLimits.HIGHEST_ALLOWED_MAX_MESSAGE_BYTES
               + ": "
               + maxMessageBytes);
     }
@@ -505,11 +508,20 @@ public class JsonRpcClient {
   void handleOversizedInbound(WebSocketSession session, String payload) {
     long bytes = JsonRpcMessageLimits.utf8Length(payload);
     try {
-      JsonRpcRequest request = codec.decodeRequest(payload);
-      if (request.isNotification()) {
+      JsonRpcCodec.OversizedHeader header = codec.parseOversizedHeader(payload);
+      if (header.response()) {
+        log.warn(
+            "[ijsonrpc-client] oversized response-shaped frame dropped (client receives calls/notifies only), bytes={}, limit={}",
+            bytes,
+            maxMessageBytes);
+        return;
+      }
+      String method = header.method();
+      Long id = header.id();
+      if (id == null) {
         log.warn(
             "[ijsonrpc-client] oversized inbound notify dropped, method={}, bytes={}, limit={}",
-            request.method(),
+            JsonRpcServerHandler.brief(method),
             bytes,
             maxMessageBytes);
         return;
@@ -517,23 +529,22 @@ public class JsonRpcClient {
       if (session != this.session || !session.isOpen()) {
         log.warn(
             "[ijsonrpc-client] oversized inbound call dropped (stale/closed session), method={}, id={}, bytes={}, limit={}",
-            request.method(),
-            request.id(),
+            JsonRpcServerHandler.brief(method),
+            id,
             bytes,
             maxMessageBytes);
         return;
       }
       String errorPayload =
           codec.encodeResponse(
-              JsonRpcResponse.failure(
-                  request.id(), JsonRpcError.requestTooLarge(bytes, maxMessageBytes)));
+              JsonRpcResponse.failure(id, JsonRpcError.requestTooLarge(bytes, maxMessageBytes)));
       sendLock.lock();
       try {
         session.sendMessage(new TextMessage(errorPayload));
         log.warn(
             "[ijsonrpc-client] oversized inbound call rejected, method={}, id={}, bytes={}, limit={}",
-            request.method(),
-            request.id(),
+            JsonRpcServerHandler.brief(method),
+            id,
             bytes,
             maxMessageBytes);
       } finally {

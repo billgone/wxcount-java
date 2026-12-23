@@ -20,6 +20,10 @@ public record JsonRpcResponse(Object result, JsonRpcError error, Long id) {
     return new JsonRpcResponse(null, error, id);
   }
 
+  public static JsonRpcResponse failure(Long id, JsonRpcError error) {
+    return new JsonRpcResponse(null, error, id);
+  }
+
   static final class WireSerializer extends ValueSerializer<JsonRpcResponse> {
 
     @Override

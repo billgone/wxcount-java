@@ -8,7 +8,11 @@ public final class JsonRpcMessageLimits {
 
   public static final int DEFAULT_MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
 
-  public static final int MIN_MAX_MESSAGE_BYTES = 512;
+  public static final int LOWEST_ALLOWED_MAX_MESSAGE_BYTES = 512;
+
+  public static final int MIN_MAX_MESSAGE_BYTES = LOWEST_ALLOWED_MAX_MESSAGE_BYTES;
+
+  public static final int HIGHEST_ALLOWED_MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
 
   private JsonRpcMessageLimits() {}
 

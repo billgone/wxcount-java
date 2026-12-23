@@ -16,6 +16,45 @@ class JsonRpcCodecTest {
   private final JsonRpcCodec codec = new JsonRpcCodec(JacksonHelper.DEFAULT);
 
   @Test
+  void streamingHeaderSkipsNestedPayloadsAndPreservesTopLevelSemantics() {
+    JsonRpcCodec.OversizedHeader call =
+        codec.parseOversizedHeader(
+            "{\"params\":{\"method\":\"nested\",\"id\":999,\"deep\":[[[1]]]},\"method\":\"real\",\"id\":7}");
+    assertThat(call.method()).isEqualTo("real");
+    assertThat(call.id()).isEqualTo(7L);
+    assertThat(call.response()).isFalse();
+
+    JsonRpcCodec.OversizedHeader response =
+        codec.parseOversizedHeader("{\"result\":{\"id\":999},\"id\":8}");
+    assertThat(response.id()).isEqualTo(8L);
+    assertThat(response.response()).isTrue();
+
+    JsonRpcCodec.OversizedHeader noId =
+        codec.parseOversizedHeader("{\"method\":\"notify\",\"params\":[1,2,3]}");
+    assertThat(noId.id()).isNull();
+    assertThat(noId.response()).isFalse();
+  }
+
+  @Test
+  void streamingHeaderRejectsBadJsonAndInvalidEnvelopes() {
+    for (String invalid :
+        new String[] {
+          "{\"method\":\"x\"",
+          "[]",
+          "{\"id\":1} trailing",
+          "{\"method\":null,\"id\":1}",
+          "{\"method\":\"x\",\"id\":{}}",
+          "{\"jsonrpc\":null,\"id\":1}",
+          "{\"jsonrpc\":\"1.0\",\"id\":1}",
+          "{\"result\":null,\"error\":null}"
+        }) {
+      assertThatThrownBy(() -> codec.parseOversizedHeader(invalid))
+          .as("invalid frame: %s", invalid)
+          .isInstanceOf(JsonRpcException.class);
+    }
+  }
+
+  @Test
   void roundTripsCallRequest() {
     JsonRpcRequest req = JsonRpcRequest.call("slot.acquire", Map.of("category", "pg"), 7L);
     JsonRpcRequest back = codec.decodeRequest(codec.encodeRequest(req));
