@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
@@ -115,6 +116,21 @@ class JsonRpcClientPingTest {
     ScriptedWebSocketClient wsClient = new ScriptedWebSocketClient();
     WebSocketSession session = openSession(wsClient, "sess-1");
 
+    JsonRpcClient client = newClient(wsClient, new ReconnectPolicy(1, 1), new PingPolicy(60, 200));
+    client.connect(URI_ENDPOINT, AUTH);
+
+    wsClient.enqueue(ScriptedWebSocketClient.failedFuture());
+    verify(session, timeout(5_000)).close(CloseStatus.GOING_AWAY);
+    wsClient.awaitExecute(2);
+    client.shutdown();
+  }
+
+  @Test
+  void pongTimeoutWithFailingCloseStillFinalizesAsDisconnect() throws Exception {
+    ScriptedWebSocketClient wsClient = new ScriptedWebSocketClient();
+    WebSocketSession session = openSession(wsClient, "sess-1");
+
+    doThrow(new RuntimeException("close failed")).when(session).close(any(CloseStatus.class));
     JsonRpcClient client = newClient(wsClient, new ReconnectPolicy(1, 1), new PingPolicy(60, 200));
     client.connect(URI_ENDPOINT, AUTH);
 

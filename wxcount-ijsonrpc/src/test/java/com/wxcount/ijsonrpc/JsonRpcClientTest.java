@@ -160,4 +160,34 @@ class JsonRpcClientTest {
                     session, "{\"jsonrpc\":\"2.0\",\"method\":\"_ack\",\"params\":{\"ackId\":7}}"))
         .doesNotThrowAnyException();
   }
+
+  @Test
+  void publicConstructorAppliesMessageLimitAndShutsDownCleanly() {
+
+    JsonRpcClient client =
+        new JsonRpcClient(
+            JacksonHelper.DEFAULT,
+            new JsonRpcDispatcher(),
+            Runnable::run,
+            new ReconnectPolicy(1, 1),
+            new PingPolicy(10_000, 10_000),
+            4096);
+
+    assertThat(client.maxMessageBytes()).isEqualTo(4096);
+    client.shutdown();
+  }
+
+  @Test
+  void ackNotifyWithoutMapParamsIsIgnoredWithoutThrowing() throws Exception {
+    JsonRpcDispatcher dispatcher = new JsonRpcDispatcher();
+    JsonRpcClient client = new JsonRpcClient(JacksonHelper.DEFAULT, dispatcher, Runnable::run);
+    List<String> acks = new CopyOnWriteArrayList<>();
+    client.onAck(acks::add);
+    WebSocketSession session = mock(WebSocketSession.class);
+
+    assertThatCode(
+            () -> client.handleIncoming(session, "{\"jsonrpc\":\"2.0\",\"method\":\"_ack\"}"))
+        .doesNotThrowAnyException();
+    assertThat(acks).isEmpty();
+  }
 }

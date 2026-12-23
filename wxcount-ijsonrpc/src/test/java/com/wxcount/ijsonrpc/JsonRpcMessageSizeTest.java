@@ -794,6 +794,13 @@ class JsonRpcMessageSizeTest {
     handler.handleTextMessage(session, new TextMessage(oversized));
 
     verify(session, never()).sendMessage(any(TextMessage.class));
+
+    handler.handleTextMessage(
+        session,
+        new TextMessage(codec.encodeRequest(JsonRpcRequest.call("echo", Map.of("x", 1), 9))));
+    ArgumentCaptor<TextMessage> sent = ArgumentCaptor.forClass(TextMessage.class);
+    verify(session, atLeast(1)).sendMessage(sent.capture());
+    assertThat(sent.getValue().getPayload()).contains("\"id\":9");
     client.shutdown();
   }
 
