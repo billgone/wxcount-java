@@ -20,7 +20,11 @@ public enum IjsonrpcErrorCode implements StandardErrorCode {
 
   NO_CONNECTION(6005, "ijsonrpc.no_connection", 503),
 
-  PROTOCOL_VIOLATION(6006, "ijsonrpc.protocol_violation", 500);
+  PROTOCOL_VIOLATION(6006, "ijsonrpc.protocol_violation", 500),
+
+  MESSAGE_TOO_LARGE(6007, "ijsonrpc.message_too_large", 500),
+
+  RESPONSE_TOO_LARGE(6008, "ijsonrpc.response_too_large", 502);
 
   private final int sequence;
   private final String messageKey;

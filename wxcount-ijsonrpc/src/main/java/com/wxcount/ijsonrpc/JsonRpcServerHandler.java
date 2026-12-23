@@ -41,6 +41,10 @@ public class JsonRpcServerHandler extends TextWebSocketHandler {
     String method = "?";
     try {
       String key = connectionKey(session);
+      if (JsonRpcMessageLimits.exceeds(payload, server.maxMessageBytes())) {
+        server.handleOversizedInbound(key, session, payload);
+        return;
+      }
       if (server.codec().isResponse(payload)) {
         server.handleResponse(key, session, server.codec().decodeResponse(payload));
       } else {

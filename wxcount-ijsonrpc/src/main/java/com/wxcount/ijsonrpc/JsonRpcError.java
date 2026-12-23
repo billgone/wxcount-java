@@ -5,6 +5,7 @@
 package com.wxcount.ijsonrpc;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import java.util.Map;
 
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record JsonRpcError(int code, String message, Object data) {
@@ -16,6 +17,24 @@ public record JsonRpcError(int code, String message, Object data) {
   public static final int METHOD_NOT_FOUND = -32_601;
 
   public static final int INTERNAL_ERROR = -32_603;
+
+  public static final int RESPONSE_TOO_LARGE = -32_001;
+
+  public static final int REQUEST_TOO_LARGE = -32_002;
+
+  public static JsonRpcError requestTooLarge(long bytes, long limit) {
+    return new JsonRpcError(
+        REQUEST_TOO_LARGE,
+        "request message too large: bytes=" + bytes + ", limit=" + limit,
+        Map.of("bytes", bytes, "limit", limit));
+  }
+
+  public static JsonRpcError responseTooLarge(long bytes, long limit) {
+    return new JsonRpcError(
+        RESPONSE_TOO_LARGE,
+        "response message too large: bytes=" + bytes + ", limit=" + limit,
+        Map.of("bytes", bytes, "limit", limit));
+  }
 
   public static JsonRpcError methodNotFound(String method) {
     return new JsonRpcError(METHOD_NOT_FOUND, "method not found: " + method, null);

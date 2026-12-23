@@ -21,8 +21,17 @@ public class JsonRpcClientHandler extends TextWebSocketHandler {
   }
 
   @Override
+  public void afterConnectionEstablished(WebSocketSession session) throws Exception {
+    session.setTextMessageSizeLimit(client.maxMessageBytes());
+  }
+
+  @Override
   protected void handleTextMessage(WebSocketSession session, TextMessage message) {
     String payload = message.getPayload();
+    if (JsonRpcMessageLimits.exceeds(payload, client.maxMessageBytes())) {
+      client.handleOversizedInbound(session, payload);
+      return;
+    }
     if (isControlFrame(payload)) {
       client.handleIncoming(session, payload);
       return;

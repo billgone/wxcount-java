@@ -37,6 +37,7 @@ public class JsonRpcServer {
   private final Map<String, JsonRpcConnection> connections = new ConcurrentHashMap<>();
   private final long pingSilenceMs;
   private final Duration correlationGrace;
+  private final int maxMessageBytes;
   private final ScheduledExecutorService pingScheduler;
   private final AtomicBoolean stopped = new AtomicBoolean(false);
 
@@ -54,10 +55,26 @@ public class JsonRpcServer {
   }
 
   public JsonRpcServer(Jackson jackson, Duration pingSilenceTimeout) {
-    this(jackson, pingSilenceTimeout, DEFAULT_CORRELATION_GRACE);
+    this(jackson, pingSilenceTimeout, JsonRpcMessageLimits.DEFAULT_MAX_MESSAGE_BYTES);
+  }
+
+  public JsonRpcServer(Jackson jackson, Duration pingSilenceTimeout, int maxMessageBytes) {
+    this(jackson, pingSilenceTimeout, DEFAULT_CORRELATION_GRACE, maxMessageBytes);
   }
 
   JsonRpcServer(Jackson jackson, Duration pingSilenceTimeout, Duration correlationGrace) {
+    this(
+        jackson,
+        pingSilenceTimeout,
+        correlationGrace,
+        JsonRpcMessageLimits.DEFAULT_MAX_MESSAGE_BYTES);
+  }
+
+  JsonRpcServer(
+      Jackson jackson,
+      Duration pingSilenceTimeout,
+      Duration correlationGrace,
+      int maxMessageBytes) {
     this.codec = new JsonRpcCodec(jackson);
     this.handler = new JsonRpcServerHandler(this);
     if (pingSilenceTimeout == null
@@ -72,8 +89,17 @@ public class JsonRpcServer {
           SystemErrorCode.INVALID_ARGUMENT,
           "correlationGrace must not be null or negative: " + correlationGrace);
     }
+    if (maxMessageBytes < JsonRpcMessageLimits.MIN_MAX_MESSAGE_BYTES) {
+      throw new BadRequestException(
+          SystemErrorCode.INVALID_ARGUMENT,
+          "maxMessageBytes must be at least "
+              + JsonRpcMessageLimits.MIN_MAX_MESSAGE_BYTES
+              + ": "
+              + maxMessageBytes);
+    }
     this.pingSilenceMs = pingSilenceTimeout.toMillis();
     this.correlationGrace = correlationGrace;
+    this.maxMessageBytes = maxMessageBytes;
     this.pingScheduler =
         Executors.newSingleThreadScheduledExecutor(
             r -> {
@@ -85,6 +111,67 @@ public class JsonRpcServer {
 
   JsonRpcCodec codec() {
     return codec;
+  }
+
+  int maxMessageBytes() {
+    return maxMessageBytes;
+  }
+
+  void handleOversizedInbound(String key, WebSocketSession session, String payload) {
+    long bytes = JsonRpcMessageLimits.utf8Length(payload);
+    JsonRpcConnection conn = connections.get(key);
+    if (conn == null || !conn.ownsSession(session)) {
+      log.warn(
+          "[ijsonrpc-server] oversized inbound frame dropped (unknown/superseded connection), key={}, bytes={}, limit={}",
+          key,
+          bytes,
+          maxMessageBytes);
+      return;
+    }
+    try {
+      if (codec.isResponse(payload)) {
+        JsonRpcResponse response = codec.decodeResponse(payload);
+        if (response.id() != null
+            && conn.pending()
+                .fail(
+                    response.id(),
+                    new JsonRpcException(
+                        IjsonrpcErrorCode.RESPONSE_TOO_LARGE,
+                        "inbound response too large: bytes=" + bytes + ", limit=" + maxMessageBytes,
+                        bytes,
+                        maxMessageBytes))) {
+          conn.correlations().remove(response.id());
+          log.warn(
+              "[ijsonrpc-server] oversized inbound response rejected, key={}, id={}, bytes={}, limit={}",
+              key,
+              response.id(),
+              bytes,
+              maxMessageBytes);
+          return;
+        }
+        log.warn(
+            "[ijsonrpc-server] oversized inbound response dropped (no pending), key={}, id={}, bytes={}, limit={}",
+            key,
+            response.id(),
+            bytes,
+            maxMessageBytes);
+        return;
+      }
+      JsonRpcRequest request = codec.decodeRequest(payload);
+      log.warn(
+          "[ijsonrpc-server] oversized inbound request/notify dropped, key={}, method={}, bytes={}, limit={}",
+          key,
+          request.method(),
+          bytes,
+          maxMessageBytes);
+    } catch (Exception e) {
+      log.warn(
+          "[ijsonrpc-server] oversized inbound frame dropped (unparseable), key={}, bytes={}, limit={}, err={}",
+          key,
+          bytes,
+          maxMessageBytes,
+          JsonRpcServerHandler.summarize(e));
+    }
   }
 
   BiConsumer<String, JsonRpcRequest> notifyListener() {
@@ -116,8 +203,10 @@ public class JsonRpcServer {
       throw new InternalErrorException(
           SystemErrorCode.ILLEGAL_STATE, "server shut down; new connections are rejected");
     }
+    session.setTextMessageSizeLimit(maxMessageBytes);
     session.getAttributes().put(JsonRpcServerHandler.ATTR_CONNECTION_KEY, connectionKey);
-    JsonRpcConnection conn = new JsonRpcConnection(this, connectionKey, session, codec);
+    JsonRpcConnection conn =
+        new JsonRpcConnection(this, connectionKey, session, codec, maxMessageBytes);
     JsonRpcConnection superseded = connections.put(connectionKey, conn);
     if (superseded != null) {
       superseded.cancelPingDeadline();
@@ -289,6 +378,19 @@ public class JsonRpcServer {
       return failed;
     }
     long id = conn.nextId();
+
+    String payload;
+    try {
+      payload = conn.encodeCall(method, params, id);
+    } catch (JsonRpcException tooLarge) {
+      log.warn(
+          "[ijsonrpc-server] invoke rejected before send, key={}, method={}, id={}, err={}",
+          connectionKey,
+          method,
+          id,
+          tooLarge.getMessage());
+      return CompletableFuture.failedFuture(tooLarge);
+    }
     CompletableFuture<JsonRpcResponse> future = conn.pending().register(id);
     if (correlation != null) {
       registerCorrelation(conn, connectionKey, method, id, correlation, timeout);
@@ -315,7 +417,7 @@ public class JsonRpcServer {
             TimeUnit.MILLISECONDS);
     future.whenComplete((r, e) -> timeoutTask.cancel(false));
     try {
-      conn.sendCall(method, params, id);
+      conn.send(payload);
       if (log.isDebugEnabled()) {
         log.debug(
             "[ijsonrpc-server] invoke sent, key={}, method={}, id={}", connectionKey, method, id);

@@ -24,6 +24,7 @@ final class JsonRpcConnection {
   private final String key;
   private final WebSocketSession session;
   private final JsonRpcCodec codec;
+  private final long maxMessageBytes;
   private final AtomicLong idSequence = new AtomicLong(0);
   private final PendingRequests pending = new PendingRequests();
   private final Map<Long, String> correlations = new ConcurrentHashMap<>();
@@ -33,11 +34,16 @@ final class JsonRpcConnection {
   private volatile ScheduledFuture<?> pingDeadline;
 
   JsonRpcConnection(
-      JsonRpcServer server, String key, WebSocketSession session, JsonRpcCodec codec) {
+      JsonRpcServer server,
+      String key,
+      WebSocketSession session,
+      JsonRpcCodec codec,
+      long maxMessageBytes) {
     this.server = server;
     this.key = key;
     this.session = session;
     this.codec = codec;
+    this.maxMessageBytes = maxMessageBytes;
   }
 
   PendingRequests pending() {
@@ -57,16 +63,18 @@ final class JsonRpcConnection {
     return session == eventSession;
   }
 
-  void sendCall(String method, Object params, long id) throws IOException {
+  String encodeCall(String method, Object params, long id) {
     String payload = codec.encodeRequest(JsonRpcRequest.call(method, params, id));
-    send(payload);
+    JsonRpcMessageLimits.requireWithin(payload, maxMessageBytes, "method=" + method);
+    return payload;
   }
 
   void sendNotify(String method, Object params) throws IOException {
     send(codec.encodeRequest(JsonRpcRequest.notify(method, params)));
   }
 
-  private void send(String payload) throws IOException {
+  void send(String payload) throws IOException {
+    JsonRpcMessageLimits.requireWithin(payload, maxMessageBytes, "outbound message");
     sendLock.lock();
     try {
       session.sendMessage(new TextMessage(payload));

@@ -5,6 +5,7 @@
 package com.wxcount.ijsonrpc;
 
 import com.wxcount.common.error.SystemErrorCode;
+import com.wxcount.common.exception.BadRequestException;
 import com.wxcount.common.exception.InternalErrorException;
 import com.wxcount.common.json.Jackson;
 import java.net.URI;
@@ -41,6 +42,7 @@ public class JsonRpcClient {
   private final Executor executor;
   private final ReconnectPolicy reconnectPolicy;
   private final PingPolicy pingPolicy;
+  private final int maxMessageBytes;
   private final WebSocketClient webSocketClient;
   private final long connectTimeoutMs;
   private final ScheduledExecutorService scheduler;
@@ -96,6 +98,25 @@ public class JsonRpcClient {
         executor,
         policy,
         pingPolicy,
+        JsonRpcMessageLimits.DEFAULT_MAX_MESSAGE_BYTES,
+        new StandardWebSocketClient(),
+        DEFAULT_CONNECT_TIMEOUT_MS);
+  }
+
+  public JsonRpcClient(
+      Jackson jackson,
+      JsonRpcDispatcher dispatcher,
+      Executor executor,
+      ReconnectPolicy policy,
+      PingPolicy pingPolicy,
+      int maxMessageBytes) {
+    this(
+        jackson,
+        dispatcher,
+        executor,
+        policy,
+        pingPolicy,
+        maxMessageBytes,
         new StandardWebSocketClient(),
         DEFAULT_CONNECT_TIMEOUT_MS);
   }
@@ -108,11 +129,40 @@ public class JsonRpcClient {
       PingPolicy pingPolicy,
       WebSocketClient webSocketClient,
       long connectTimeoutMs) {
+    this(
+        jackson,
+        dispatcher,
+        executor,
+        policy,
+        pingPolicy,
+        JsonRpcMessageLimits.DEFAULT_MAX_MESSAGE_BYTES,
+        webSocketClient,
+        connectTimeoutMs);
+  }
+
+  JsonRpcClient(
+      Jackson jackson,
+      JsonRpcDispatcher dispatcher,
+      Executor executor,
+      ReconnectPolicy policy,
+      PingPolicy pingPolicy,
+      int maxMessageBytes,
+      WebSocketClient webSocketClient,
+      long connectTimeoutMs) {
+    if (maxMessageBytes < JsonRpcMessageLimits.MIN_MAX_MESSAGE_BYTES) {
+      throw new BadRequestException(
+          SystemErrorCode.INVALID_ARGUMENT,
+          "maxMessageBytes must be at least "
+              + JsonRpcMessageLimits.MIN_MAX_MESSAGE_BYTES
+              + ": "
+              + maxMessageBytes);
+    }
     this.codec = new JsonRpcCodec(jackson);
     this.dispatcher = dispatcher;
     this.executor = executor;
     this.reconnectPolicy = policy;
     this.pingPolicy = pingPolicy;
+    this.maxMessageBytes = maxMessageBytes;
     this.webSocketClient = webSocketClient;
     this.connectTimeoutMs = connectTimeoutMs;
     this.scheduler =
@@ -122,6 +172,10 @@ public class JsonRpcClient {
               t.setDaemon(true);
               return t;
             });
+  }
+
+  public int maxMessageBytes() {
+    return maxMessageBytes;
   }
 
   public void onAck(Consumer<String> listener) {
@@ -411,6 +465,15 @@ public class JsonRpcClient {
     }
   }
 
+  public long notifySize(String method, Object params) {
+    return JsonRpcMessageLimits.utf8Length(
+        codec.encodeRequest(JsonRpcRequest.notify(method, params)));
+  }
+
+  public boolean canNotify(String method, Object params) {
+    return notifySize(method, params) <= maxMessageBytes;
+  }
+
   @SuppressWarnings("PMD.CloseResource")
   public void notify(String method, Object params) {
     WebSocketSession current = this.session;
@@ -419,6 +482,15 @@ public class JsonRpcClient {
       return;
     }
     String payload = codec.encodeRequest(JsonRpcRequest.notify(method, params));
+    if (JsonRpcMessageLimits.exceeds(payload, maxMessageBytes)) {
+
+      log.warn(
+          "[ijsonrpc-client] notify dropped (message too large), method={}, bytes={}, limit={}",
+          method,
+          JsonRpcMessageLimits.utf8Length(payload),
+          maxMessageBytes);
+      return;
+    }
     sendLock.lock();
     try {
       current.sendMessage(new TextMessage(payload));
@@ -426,6 +498,53 @@ public class JsonRpcClient {
       log.warn("[ijsonrpc-client] notify send failed, method={}, err={}", method, e);
     } finally {
       sendLock.unlock();
+    }
+  }
+
+  @SuppressWarnings("PMD.CompareObjectsWithEquals")
+  void handleOversizedInbound(WebSocketSession session, String payload) {
+    long bytes = JsonRpcMessageLimits.utf8Length(payload);
+    try {
+      JsonRpcRequest request = codec.decodeRequest(payload);
+      if (request.isNotification()) {
+        log.warn(
+            "[ijsonrpc-client] oversized inbound notify dropped, method={}, bytes={}, limit={}",
+            request.method(),
+            bytes,
+            maxMessageBytes);
+        return;
+      }
+      if (session != this.session || !session.isOpen()) {
+        log.warn(
+            "[ijsonrpc-client] oversized inbound call dropped (stale/closed session), method={}, id={}, bytes={}, limit={}",
+            request.method(),
+            request.id(),
+            bytes,
+            maxMessageBytes);
+        return;
+      }
+      String errorPayload =
+          codec.encodeResponse(
+              JsonRpcResponse.failure(
+                  request.id(), JsonRpcError.requestTooLarge(bytes, maxMessageBytes)));
+      sendLock.lock();
+      try {
+        session.sendMessage(new TextMessage(errorPayload));
+        log.warn(
+            "[ijsonrpc-client] oversized inbound call rejected, method={}, id={}, bytes={}, limit={}",
+            request.method(),
+            request.id(),
+            bytes,
+            maxMessageBytes);
+      } finally {
+        sendLock.unlock();
+      }
+    } catch (Exception e) {
+      log.warn(
+          "[ijsonrpc-client] oversized inbound frame dropped (unparseable/send failed), bytes={}, limit={}, err={}",
+          bytes,
+          maxMessageBytes,
+          JsonRpcServerHandler.summarize(e));
     }
   }
 
@@ -466,6 +585,20 @@ public class JsonRpcClient {
             (response, ignored) -> {
               try {
                 String payload = codec.encodeResponse(response);
+                long bytes = JsonRpcMessageLimits.utf8Length(payload);
+                if (bytes > maxMessageBytes) {
+                  log.warn(
+                      "[ijsonrpc-client] response too large, error response sent instead, method={},"
+                          + " id={}, bytes={}, limit={}",
+                      request.method(),
+                      request.id(),
+                      bytes,
+                      maxMessageBytes);
+                  payload =
+                      codec.encodeResponse(
+                          JsonRpcResponse.failure(
+                              request.id(), JsonRpcError.responseTooLarge(bytes, maxMessageBytes)));
+                }
                 sendLock.lock();
                 try {
                   session.sendMessage(new TextMessage(payload));
