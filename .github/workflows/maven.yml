@@ -35,11 +35,11 @@ jobs:
       with:
         repository: billgone/maven
         ref: ${{ vars.MAVEN_TOOLS_SHA }}
-        path: tools-repo
+        path: ${{ runner.temp }}/tools-repo
     - name: Write public-only Maven settings
       run: |
         set -euo pipefail
-        PYTHONPATH=tools-repo python3 -m tools.maven_publish write-public-settings \
+        PYTHONPATH="$RUNNER_TEMP/tools-repo" python3 -m tools.maven_publish write-public-settings \
           --output "$RUNNER_TEMP/public-settings.xml"
     - name: Set up JDK 25
       uses: actions/setup-java@v4
