@@ -34,7 +34,7 @@ mvn install -DskipTests  # 跳过测试
 wxcount-java 的公开发布走两级 Maven 仓库（构件全部经 GPG 签名，发布流水线见 `.github/workflows/`）：
 
 - **日常版本（GitHub Pages 公共构件仓）**：每个 release 构建一次，发布到 wxcount-java / kailash /
-  wxcount-iam 三产品共享的公共构件仓 `https://qiangyt.github.io/maven`（wxcount-java / kailash 的
+  wxcount-iam 三产品共享的公共构件仓 `https://billgone.github.io/maven`（wxcount-java / kailash 的
   groupId 为 `com.wxcount`，wxcount-iam 为 `com.wxcount.iam`）。
   发布即上架，最新版本先到。
 - **Maven Central（定期版本）**：Central 上的版本由 Central workflow（`release.yml`）**从 Pages
@@ -51,7 +51,7 @@ Maven 项目在 `pom.xml`（或 `settings.xml` 的 profile）里加仓库声明�
 <repositories>
     <repository>
         <id>wxcount-maven</id>
-        <url>https://qiangyt.github.io/maven</url>
+        <url>https://billgone.github.io/maven</url>
         <releases>
             <enabled>true</enabled>
         </releases>
@@ -76,8 +76,8 @@ Maven 项目在 `pom.xml`（或 `settings.xml` 的 profile）里加仓库声明�
 
 ### 签名验证
 
-所有构件经 GPG 签名。发布公钥随构件仓分发（`qiangyt/maven` 仓的
-[`tools/keys/wxcount-release.asc`](https://github.com/qiangyt/maven/blob/master/tools/keys/wxcount-release.asc)），
+所有构件经 GPG 签名。发布公钥随构件仓分发（`billgone/maven` 仓的
+[`tools/keys/wxcount-release.asc`](https://github.com/billgone/maven/blob/master/tools/keys/wxcount-release.asc)），
 指纹：
 
 ```

@@ -16,7 +16,7 @@ applications, so their security posture largely follows your application's deplo
 Please do **not** report security vulnerabilities through public GitHub issues.
 
 - Preferred: open a private vulnerability report via
-  [GitHub Security Advisories](https://github.com/qiangyt/wxcount-java/security/advisories).
+  [GitHub Security Advisories](https://github.com/billgone/wxcount-java/security/advisories).
 - Alternatively, email **qiangyt@wxcount.com** (please use a descriptive subject such as
   "wxcount-java security report").
 

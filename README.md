@@ -34,7 +34,7 @@ Integration tests (`src/it/`) rely on an internal test environment and are not p
 wxcount-java is published to two Maven repositories (all artifacts are GPG-signed; see `.github/workflows/` for the release pipelines):
 
 - **Everyday versions (GitHub Pages public artifact repo)**: built once per release and published to
-  `https://qiangyt.github.io/maven`, the public artifact repo shared by the three products
+  `https://billgone.github.io/maven`, the public artifact repo shared by the three products
   wxcount-java / kailash / wxcount-iam (groupId `com.wxcount` for wxcount-java and kailash;
   `com.wxcount.iam` for wxcount-iam). Artifacts appear immediately
   after publishing; the newest version lands here first.
@@ -55,7 +55,7 @@ public version from Pages:
 <repositories>
     <repository>
         <id>wxcount-maven</id>
-        <url>https://qiangyt.github.io/maven</url>
+        <url>https://billgone.github.io/maven</url>
         <releases>
             <enabled>true</enabled>
         </releases>
@@ -82,8 +82,8 @@ repository), but the versions available there may lag behind Pages.
 ### Signature verification
 
 All artifacts are GPG-signed. The release public key is distributed with the artifact repo (the
-[`tools/keys/wxcount-release.asc`](https://github.com/qiangyt/maven/blob/master/tools/keys/wxcount-release.asc)
-file in the `qiangyt/maven` repo), fingerprint:
+[`tools/keys/wxcount-release.asc`](https://github.com/billgone/maven/blob/master/tools/keys/wxcount-release.asc)
+file in the `billgone/maven` repo), fingerprint:
 
 ```
 6C1F74FA8C7688861CFD653FF1D76E039925D973
