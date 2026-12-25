@@ -35,7 +35,7 @@ jobs:
         with:
           repository: billgone/maven
           ref: ${{ vars.MAVEN_TOOLS_SHA }}
-          path: ${{ runner.temp }}/tools-repo
+          path: tools-repo
       - name: Validate tag and derive SHA
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -63,15 +63,15 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          PYTHONPATH="$RUNNER_TEMP/tools-repo" python3 -m tools.maven_publish rebuild-central \
+          PYTHONPATH=tools-repo python3 -m tools.maven_publish rebuild-central \
             --base-url https://billgone.github.io/maven \
             --product wxcount-java \
             --source-repo billgone/wxcount-java \
             --release-tag "$RELEASE_TAG" \
             --release-sha "$RELEASE_SHA" \
-            --public-key "$RUNNER_TEMP/tools-repo/tools/keys/wxcount-release.asc" \
+            --public-key tools-repo/tools/keys/wxcount-release.asc \
             --output central-bundle.zip
           if [ "$DRY_RUN" = "false" ]; then
-            PYTHONPATH="$RUNNER_TEMP/tools-repo" python3 -m tools.maven_publish upload-central \
+            PYTHONPATH=tools-repo python3 -m tools.maven_publish upload-central \
               --bundle central-bundle.zip
           fi

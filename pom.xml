@@ -420,6 +420,8 @@
 
                                 <exclude>**/tools/**</exclude>
 
+                                <exclude>tools-repo/**</exclude>
+
                                 <exclude>env.py</exclude>
                             </excludes>
                         </licenseSet>

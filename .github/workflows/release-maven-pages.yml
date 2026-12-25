@@ -42,7 +42,7 @@ jobs:
         with:
           repository: billgone/maven
           ref: ${{ vars.MAVEN_TOOLS_SHA }}
-          path: ${{ runner.temp }}/tools-repo
+          path: tools-repo
       - name: Derive release SHA from tag
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -65,12 +65,12 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          PYTHONPATH="$RUNNER_TEMP/tools-repo" python3 -m tools.maven_publish verify-pages \
+          PYTHONPATH=tools-repo python3 -m tools.maven_publish verify-pages \
             --base-url https://billgone.github.io/maven \
             --product wxcount-java \
             --release-tag "$RELEASE_TAG" \
             --release-sha "$RELEASE_SHA" \
-            --public-key "$RUNNER_TEMP/tools-repo/tools/keys/wxcount-release.asc"
+            --public-key tools-repo/tools/keys/wxcount-release.asc
 
   build:
     if: ${{ inputs.mode != 'verify-existing' }}
@@ -113,16 +113,16 @@ jobs:
         with:
           repository: billgone/maven
           ref: ${{ vars.MAVEN_TOOLS_SHA }}
-          path: ${{ runner.temp }}/tools-repo
+          path: tools-repo
       - name: Write public-only Maven settings
         run: |
           set -euo pipefail
-          PYTHONPATH="$RUNNER_TEMP/tools-repo" python3 -m tools.maven_publish write-public-settings \
+          PYTHONPATH=tools-repo python3 -m tools.maven_publish write-public-settings \
             --output "$RUNNER_TEMP/public-settings.xml"
       - name: Check public upstream dependencies
         run: |
           set -euo pipefail
-          PYTHONPATH="$RUNNER_TEMP/tools-repo" python3 -m tools.maven_publish check-upstreams \
+          PYTHONPATH=tools-repo python3 -m tools.maven_publish check-upstreams \
             --pom-root . \
             --pages-base-url https://billgone.github.io/maven
       - name: Set up JDK 25
@@ -152,7 +152,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          PYTHONPATH="$RUNNER_TEMP/tools-repo" python3 -m tools.maven_publish prepare-pages \
+          PYTHONPATH=tools-repo python3 -m tools.maven_publish prepare-pages \
             --bundle target/central-publishing/central-bundle.zip \
             --pom pom.xml \
             --product wxcount-java \
@@ -161,7 +161,7 @@ jobs:
             --release-sha "$RELEASE_SHA" \
             --version "${RELEASE_TAG#v}" \
             --central-plugin-version 0.12.0 \
-            --public-key "$RUNNER_TEMP/tools-repo/tools/keys/wxcount-release.asc" \
+            --public-key tools-repo/tools/keys/wxcount-release.asc \
             --output staging
       - name: Upload dry-run artifacts
         uses: actions/upload-artifact@v4
@@ -182,7 +182,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          PYTHONPATH="$RUNNER_TEMP/tools-repo" python3 -m tools.maven_publish publish-pages \
+          PYTHONPATH=tools-repo python3 -m tools.maven_publish publish-pages \
             --repo target-repo \
             --staging staging/repo \
             --manifest staging/release-manifest.json \
