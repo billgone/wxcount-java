@@ -584,8 +584,16 @@ public class JsonRpcClient {
     return notifySize(method, params) <= maxMessageBytes;
   }
 
-  @SuppressWarnings("PMD.CloseResource")
+  public Object connectionToken() {
+    return this.session;
+  }
+
   public void notify(String method, Object params) {
+    notify(this.session, method, params);
+  }
+
+  @SuppressWarnings({"PMD.CloseResource", "PMD.CompareObjectsWithEquals"})
+  public void notify(Object expectedToken, String method, Object params) {
     WebSocketSession current = this.session;
     if (current == null || !current.isOpen()) {
       log.warn("[ijsonrpc-client] notify dropped (not connected), method={}", method);
@@ -603,6 +611,13 @@ public class JsonRpcClient {
     }
     sendLock.lock();
     try {
+      if (current != expectedToken || this.session != expectedToken || !current.isOpen()) {
+        log.warn(
+            "[ijsonrpc-client] token notify dropped (connection changed), method={}, sessionId={}",
+            method,
+            current.getId());
+        return;
+      }
       current.sendMessage(new TextMessage(payload));
     } catch (Exception e) {
       log.warn("[ijsonrpc-client] notify send failed, method={}, err={}", method, e);

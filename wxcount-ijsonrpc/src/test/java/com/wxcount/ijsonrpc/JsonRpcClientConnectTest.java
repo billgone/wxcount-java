@@ -9,10 +9,15 @@ import java.io.IOException;
 import java.net.URI;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.client.WebSocketClient;
@@ -65,6 +70,147 @@ class JsonRpcClientConnectTest {
 
     client.connect(URI_ENDPOINT, AUTH);
     assertThat(wsClient.executeCount.get()).isOne();
+  }
+
+  @Test
+  void connectionTokenNotifySendsOnCurrentSession() throws Exception {
+    ScriptedWebSocketClient wsClient = new ScriptedWebSocketClient();
+    WebSocketSession session = mock(WebSocketSession.class);
+    when(session.isOpen()).thenReturn(true);
+    wsClient.enqueue(CompletableFuture.completedFuture(session));
+    JsonRpcClient client =
+        new JsonRpcClient(
+            JacksonHelper.DEFAULT,
+            new JsonRpcDispatcher(),
+            Runnable::run,
+            new ReconnectPolicy(1, 1),
+            PingPolicy.DEFAULT,
+            wsClient,
+            10_000);
+    client.connect(URI_ENDPOINT, AUTH);
+    Object token = client.connectionToken();
+    assertThat(token).isSameAs(session);
+
+    client.notify(token, "agent.heartbeat", Map.of("healthy", true));
+
+    ArgumentCaptor<TextMessage> sent = ArgumentCaptor.forClass(TextMessage.class);
+    verify(session).sendMessage(sent.capture());
+    assertThat(sent.getValue().getPayload()).contains("\"method\":\"agent.heartbeat\"");
+    client.shutdown();
+  }
+
+  @Test
+  void connectionTokenNotifyDropsOldTokenAfterReconnect() throws Exception {
+    ScriptedWebSocketClient wsClient = new ScriptedWebSocketClient();
+    WebSocketSession oldSession = mock(WebSocketSession.class);
+    when(oldSession.isOpen()).thenReturn(true);
+    when(oldSession.getId()).thenReturn("old");
+    WebSocketSession newSession = mock(WebSocketSession.class);
+    when(newSession.isOpen()).thenReturn(true);
+    when(newSession.getId()).thenReturn("new");
+    wsClient.enqueue(CompletableFuture.completedFuture(oldSession));
+    wsClient.enqueue(CompletableFuture.completedFuture(newSession));
+    JsonRpcClient client =
+        new JsonRpcClient(
+            JacksonHelper.DEFAULT,
+            new JsonRpcDispatcher(),
+            Runnable::run,
+            new ReconnectPolicy(1, 1),
+            PingPolicy.DEFAULT,
+            wsClient,
+            10_000);
+    CountDownLatch reconnected = new CountDownLatch(1);
+    AtomicInteger connections = new AtomicInteger();
+    client.onConnected(
+        () -> {
+          if (connections.incrementAndGet() == 2) {
+            reconnected.countDown();
+          }
+        });
+    client.connect(URI_ENDPOINT, AUTH);
+    Object oldToken = client.connectionToken();
+
+    new JsonRpcClientHandler(client, Runnable::run)
+        .afterConnectionClosed(oldSession, CloseStatus.GOING_AWAY);
+    assertThat(reconnected.await(5, TimeUnit.SECONDS)).isTrue();
+    assertThat(client.connectionToken()).isSameAs(newSession);
+
+    client.notify(oldToken, "agent.heartbeat", Map.of("healthy", true));
+    client.notify(client.connectionToken(), "agent.heartbeat", Map.of("healthy", true));
+
+    verify(oldSession, never()).sendMessage(any());
+    verify(newSession).sendMessage(any());
+    client.shutdown();
+  }
+
+  @Test
+  void connectionTokenNotifyRechecksUnderSendLockAfterSessionReplacement() throws Exception {
+    ScriptedWebSocketClient wsClient = new ScriptedWebSocketClient();
+    WebSocketSession oldSession = mock(WebSocketSession.class);
+    when(oldSession.isOpen()).thenReturn(true);
+    when(oldSession.getId()).thenReturn("old");
+    WebSocketSession newSession = mock(WebSocketSession.class);
+    when(newSession.isOpen()).thenReturn(true);
+    when(newSession.getId()).thenReturn("new");
+    wsClient.enqueue(CompletableFuture.completedFuture(oldSession));
+    wsClient.enqueue(CompletableFuture.completedFuture(newSession));
+    JsonRpcClient client =
+        new JsonRpcClient(
+            JacksonHelper.DEFAULT,
+            new JsonRpcDispatcher(),
+            Runnable::run,
+            new ReconnectPolicy(1, 1),
+            PingPolicy.DEFAULT,
+            wsClient,
+            10_000);
+    CountDownLatch reconnected = new CountDownLatch(1);
+    AtomicInteger connections = new AtomicInteger();
+    client.onConnected(
+        () -> {
+          if (connections.incrementAndGet() == 2) {
+            reconnected.countDown();
+          }
+        });
+    client.connect(URI_ENDPOINT, AUTH);
+    Object oldToken = client.connectionToken();
+    ReentrantLock sendLock = (ReentrantLock) ReflectionTestUtils.getField(client, "sendLock");
+    assertThat(sendLock).isNotNull();
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    sendLock.lock();
+    Thread notifier =
+        new Thread(
+            () -> {
+              try {
+                client.notify(oldToken, "agent.heartbeat", Map.of("healthy", true));
+              } catch (Throwable e) {
+                failure.set(e);
+              }
+            },
+            "token-notify-test");
+    try {
+      notifier.start();
+      awaitWaitingOnLock(notifier);
+      new JsonRpcClientHandler(client, Runnable::run)
+          .afterConnectionClosed(oldSession, CloseStatus.GOING_AWAY);
+      assertThat(reconnected.await(5, TimeUnit.SECONDS)).isTrue();
+      assertThat(client.connectionToken()).isSameAs(newSession);
+    } finally {
+      sendLock.unlock();
+    }
+    notifier.join(5_000);
+    assertThat(notifier.isAlive()).isFalse();
+    assertThat(failure.get()).isNull();
+    verify(oldSession, never()).sendMessage(any());
+    verify(newSession, never()).sendMessage(any());
+    client.shutdown();
+  }
+
+  private static void awaitWaitingOnLock(Thread thread) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+    while (thread.getState() != Thread.State.WAITING && System.nanoTime() < deadline) {
+      Thread.sleep(5);
+    }
+    assertThat(thread.getState()).as("notify 已进入发送锁等待").isEqualTo(Thread.State.WAITING);
   }
 
   @Test
