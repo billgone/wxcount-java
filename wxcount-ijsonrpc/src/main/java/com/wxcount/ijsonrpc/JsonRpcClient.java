@@ -9,6 +9,7 @@ import com.wxcount.common.exception.BadRequestException;
 import com.wxcount.common.exception.InternalErrorException;
 import com.wxcount.common.json.Jackson;
 import java.net.URI;
+import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -21,6 +22,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import lombok.extern.slf4j.Slf4j;
@@ -48,6 +50,8 @@ public class JsonRpcClient {
   private final ScheduledExecutorService scheduler;
   private final AtomicBoolean connectInFlight = new AtomicBoolean();
   private final AtomicInteger reconnectAttempt = new AtomicInteger();
+  private final AtomicLong idSequence = new AtomicLong();
+  private final PendingRequests pending = new PendingRequests();
   private final AtomicBoolean stopped = new AtomicBoolean();
   private final ReentrantLock sessionLock = new ReentrantLock();
 
@@ -468,6 +472,66 @@ public class JsonRpcClient {
     }
   }
 
+  @SuppressWarnings("PMD.CloseResource")
+  public CompletableFuture<JsonRpcResponse> invoke(String method, Object params, Duration timeout) {
+    if (method == null || method.isBlank()) {
+      throw new BadRequestException(SystemErrorCode.INVALID_ARGUMENT, "method must not be blank");
+    }
+    if (timeout == null || timeout.isZero() || timeout.isNegative()) {
+      throw new BadRequestException(
+          SystemErrorCode.INVALID_ARGUMENT, "timeout must be positive: " + timeout);
+    }
+    WebSocketSession current = this.session;
+    if (current == null || !current.isOpen()) {
+      return CompletableFuture.failedFuture(
+          new JsonRpcException(IjsonrpcErrorCode.NO_CONNECTION, "no connection"));
+    }
+    long id = idSequence.incrementAndGet();
+    String payload;
+    try {
+      payload = codec.encodeRequest(JsonRpcRequest.call(method, params, id));
+      JsonRpcMessageLimits.requireWithin(payload, maxMessageBytes, "method=" + method);
+    } catch (JsonRpcException tooLarge) {
+      return CompletableFuture.failedFuture(tooLarge);
+    }
+    CompletableFuture<JsonRpcResponse> future = pending.register(id);
+    ScheduledFuture<?> timeoutTask;
+    try {
+      timeoutTask =
+          scheduler.schedule(
+              () -> {
+                boolean failed =
+                    pending.fail(
+                        id,
+                        new JsonRpcException(
+                            IjsonrpcErrorCode.INVOKE_TIMEOUT, "invoke timeout: " + method));
+                if (failed) {
+                  log.warn("[ijsonrpc-client] invoke timeout, method={}, id={}", method, id);
+                }
+              },
+              timeout.toMillis(),
+              TimeUnit.MILLISECONDS);
+    } catch (RejectedExecutionException e) {
+      JsonRpcException failure =
+          new JsonRpcException(
+              IjsonrpcErrorCode.CONNECTION_FAILED, "scheduler rejected invoke: " + method, e);
+      pending.fail(id, failure);
+      log.warn("[ijsonrpc-client] invoke timeout scheduling failed, method={}, id={}", method, id);
+      return future;
+    }
+    future.whenComplete((response, error) -> timeoutTask.cancel(false));
+    sendLock.lock();
+    try {
+      current.sendMessage(new TextMessage(payload));
+    } catch (Exception e) {
+      pending.fail(id, new JsonRpcException(IjsonrpcErrorCode.CONNECTION_FAILED, "send failed", e));
+      log.warn("[ijsonrpc-client] invoke send failed, method={}, id={}, err={}", method, id, e);
+    } finally {
+      sendLock.unlock();
+    }
+    return future;
+  }
+
   public long notifySize(String method, Object params) {
     return JsonRpcMessageLimits.utf8Length(
         codec.encodeRequest(JsonRpcRequest.notify(method, params)));
@@ -511,7 +575,7 @@ public class JsonRpcClient {
       JsonRpcCodec.OversizedHeader header = codec.parseOversizedHeader(payload);
       if (header.response()) {
         log.warn(
-            "[ijsonrpc-client] oversized response-shaped frame dropped (client receives calls/notifies only), bytes={}, limit={}",
+            "[ijsonrpc-client] oversized response-shaped frame dropped, bytes={}, limit={}",
             bytes,
             maxMessageBytes);
         return;
@@ -559,13 +623,18 @@ public class JsonRpcClient {
     }
   }
 
+  boolean isResponseShaped(String payload) {
+    try {
+      return codec.parseOversizedHeader(payload).response();
+    } catch (RuntimeException e) {
+      return false;
+    }
+  }
+
   void handleIncoming(WebSocketSession session, String payload) {
     try {
       if (codec.isResponse(payload)) {
-
-        log.warn(
-            "[ijsonrpc-client] response-shaped message dropped (client sends notifies only), length={}",
-            payload.length());
+        handleResponse(session, payload);
         return;
       }
       JsonRpcRequest request = codec.decodeRequest(payload);
@@ -580,6 +649,20 @@ public class JsonRpcClient {
           "[ijsonrpc-client] inbound message failed, length={}, err={}",
           payload.length(),
           JsonRpcServerHandler.summarize(e));
+    }
+  }
+
+  @SuppressWarnings({"PMD.CompareObjectsWithEquals", "PMD.CloseResource"})
+  private void handleResponse(WebSocketSession session, String payload) {
+    if (session != this.session) {
+      if (log.isDebugEnabled()) {
+        log.debug("[ijsonrpc-client] stale response ignored, sessionId={}", session.getId());
+      }
+      return;
+    }
+    JsonRpcResponse response = codec.decodeResponse(payload);
+    if (!pending.complete(response)) {
+      log.warn("[ijsonrpc-client] unmatched response dropped, id={}", response.id());
     }
   }
 

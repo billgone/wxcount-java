@@ -39,6 +39,10 @@ public class JsonRpcClientHandler extends TextWebSocketHandler {
       client.handleIncoming(session, payload);
       return;
     }
+    if (client.isResponseShaped(payload)) {
+      client.handleIncoming(session, payload);
+      return;
+    }
     submit(() -> client.handleIncoming(session, payload), session);
   }
 

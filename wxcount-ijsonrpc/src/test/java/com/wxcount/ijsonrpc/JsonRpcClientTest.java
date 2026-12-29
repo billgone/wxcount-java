@@ -100,7 +100,7 @@ class JsonRpcClientTest {
   }
 
   @Test
-  void responseShapedMessageIsDroppedWithoutReachingDispatcher() throws Exception {
+  void responseShapedMessageWithoutPendingIsDroppedWithoutReachingDispatcher() throws Exception {
 
     JsonRpcDispatcher dispatcher = mock(JsonRpcDispatcher.class);
     JsonRpcClient client = new JsonRpcClient(JacksonHelper.DEFAULT, dispatcher, Runnable::run);
