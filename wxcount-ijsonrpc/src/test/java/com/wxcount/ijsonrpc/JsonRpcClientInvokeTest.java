@@ -169,9 +169,14 @@ class JsonRpcClientInvokeTest {
   void oversizedResponseWithoutPendingOnlyWarns() throws Exception {
     WebSocketSession session = mockSession();
     JsonRpcClient client = connectedClient(session);
+    Logger logger = (Logger) LoggerFactory.getLogger(JsonRpcClient.class);
+    ListAppender<ILoggingEvent> logs = new ListAppender<>();
+    logs.start();
+    logger.addAppender(logs);
     try {
       String oversized = "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":\"" + "中".repeat(200) + "\"}";
-      assertThat(JsonRpcMessageLimits.utf8Length(oversized)).isGreaterThan(LIMIT);
+      long bytes = JsonRpcMessageLimits.utf8Length(oversized);
+      assertThat(bytes).isGreaterThan(LIMIT);
 
       assertThatCode(
               () ->
@@ -179,8 +184,16 @@ class JsonRpcClientInvokeTest {
                       .handleTextMessage(session, new TextMessage(oversized)))
           .doesNotThrowAnyException();
 
+      assertThat(
+              logs.list.stream()
+                  .filter(event -> event.getLevel() == Level.WARN)
+                  .map(ILoggingEvent::getFormattedMessage)
+                  .toList())
+          .anySatisfy(
+              message -> assertThat(message).contains("id=99", "bytes=" + bytes, "limit=" + LIMIT));
       verify(session, never()).sendMessage(any(TextMessage.class));
     } finally {
+      logger.detachAppender(logs);
       client.shutdown();
     }
   }

@@ -17,7 +17,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.WebSocketSession;
 
@@ -291,11 +293,14 @@ class JsonRpcClientDisconnectTest {
     client.connect(URI_ENDPOINT, AUTH);
     wsClient.awaitExecute(1);
     List<String> events = new ArrayList<>();
+    ReentrantLock sessionLock = (ReentrantLock) ReflectionTestUtils.getField(client, "sessionLock");
+    assertThat(sessionLock).isNotNull();
     CompletableFuture<JsonRpcResponse> inflight = client.invoke("x.y", null, Duration.ofSeconds(5));
     inflight.whenComplete((response, error) -> events.add("invoke-failed"));
     client.onDisconnected(
         () -> {
           events.add("disconnected");
+          assertThat(sessionLock.isHeldByCurrentThread()).isTrue();
           assertThatThrownBy(client.invoke("x.y", null, Duration.ofSeconds(5))::join)
               .hasCauseInstanceOf(JsonRpcException.class)
               .satisfies(
