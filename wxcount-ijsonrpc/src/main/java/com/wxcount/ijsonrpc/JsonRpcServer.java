@@ -290,13 +290,15 @@ public class JsonRpcServer {
               outcome = CompletableFuture.failedFuture(e);
             }
             if (outcome == null) {
-              outcome =
-                  CompletableFuture.failedFuture(
-                      new InternalErrorException(
-                          SystemErrorCode.ILLEGAL_STATE, "onCall returned null"));
+              return;
             }
             outcome.whenComplete(
-                (response, error) -> writeCallResponse(conn, request, response, error));
+                (response, error) -> {
+                  if (error == null && response == null) {
+                    return;
+                  }
+                  writeCallResponse(conn, request, response, error);
+                });
           });
     } catch (RejectedExecutionException e) {
       log.warn("[ijsonrpc-server] call executor saturated, key={}, id={}", key, request.id());

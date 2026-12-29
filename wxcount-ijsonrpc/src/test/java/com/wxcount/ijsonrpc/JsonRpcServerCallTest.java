@@ -194,7 +194,7 @@ class JsonRpcServerCallTest {
   }
 
   @Test
-  void listenerReturningNullMapsToInternalError() throws Exception {
+  void listenerReturningNullDoesNotWriteResponse() throws Exception {
     JsonRpcServer server = new JsonRpcServer(JacksonHelper.DEFAULT, SILENCE);
     server.setCallExecutor(Runnable::run);
     server.onCall((key, session, request) -> null);
@@ -202,13 +202,11 @@ class JsonRpcServerCallTest {
 
     push(server, session);
 
-    JsonRpcResponse response = onlyResponse(server, session);
-    assertThat(response.error().code()).isEqualTo(JsonRpcError.INTERNAL_ERROR);
-    assertThat(response.error().message()).contains("onCall returned null");
+    verify(session, never()).sendMessage(any(TextMessage.class));
   }
 
   @Test
-  void listenerCompletingNullResponseMapsToInternalError() throws Exception {
+  void listenerCompletingNullResponseDoesNotWriteResponse() throws Exception {
     JsonRpcServer server = new JsonRpcServer(JacksonHelper.DEFAULT, SILENCE);
     server.setCallExecutor(Runnable::run);
     server.onCall((key, session, request) -> CompletableFuture.completedFuture(null));
@@ -216,9 +214,7 @@ class JsonRpcServerCallTest {
 
     push(server, session);
 
-    JsonRpcResponse response = onlyResponse(server, session);
-    assertThat(response.error().code()).isEqualTo(JsonRpcError.INTERNAL_ERROR);
-    assertThat(response.error().message()).isEqualTo("onCall returned no response");
+    verify(session, never()).sendMessage(any(TextMessage.class));
   }
 
   @Test
