@@ -212,13 +212,18 @@ class JsonRpcServerTest {
   }
 
   @Test
-  void callRequestFromClientIsIgnored() throws Exception {
+  void callRequestFromClientWithoutListenerGetsMethodNotFound() throws Exception {
     JsonRpcServer server = newServer();
     AtomicReference<JsonRpcRequest> received = new AtomicReference<>();
     server.onNotify((key, request) -> received.set(request));
     WebSocketSession session = openSession(server, "agent-1");
     pushMessage(server, session, "{\"jsonrpc\":\"2.0\",\"method\":\"x.y\",\"params\":{},\"id\":9}");
     assertThat(received.get()).isNull();
+    ArgumentCaptor<TextMessage> sent = ArgumentCaptor.forClass(TextMessage.class);
+    verify(session).sendMessage(sent.capture());
+    JsonRpcResponse response = server.codec().decodeResponse(sent.getValue().getPayload());
+    assertThat(response.id()).isEqualTo(9L);
+    assertThat(response.error().code()).isEqualTo(JsonRpcError.METHOD_NOT_FOUND);
   }
 
   @Test

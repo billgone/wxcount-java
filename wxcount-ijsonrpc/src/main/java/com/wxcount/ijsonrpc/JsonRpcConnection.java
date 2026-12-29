@@ -46,6 +46,10 @@ final class JsonRpcConnection {
     this.maxMessageBytes = maxMessageBytes;
   }
 
+  String key() {
+    return key;
+  }
+
   PendingRequests pending() {
     return pending;
   }

@@ -13,7 +13,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -49,6 +51,12 @@ public class JsonRpcServer {
 
   @SuppressWarnings("PMD.AvoidUsingVolatile")
   private volatile BiConsumer<String, CloseStatus> disconnectListener;
+
+  @SuppressWarnings("PMD.AvoidUsingVolatile")
+  private volatile Executor callExecutor;
+
+  @SuppressWarnings("PMD.AvoidUsingVolatile")
+  private volatile JsonRpcCallListener callListener;
 
   public JsonRpcServer(Jackson jackson) {
     this(jackson, DEFAULT_PING_SILENCE);
@@ -192,11 +200,31 @@ public class JsonRpcServer {
         return;
       }
       log.warn(
-          "[ijsonrpc-server] oversized inbound request/notify dropped, key={}, method={}, bytes={}, limit={}",
+          "[ijsonrpc-server] oversized inbound request/notify rejected, key={}, method={}, bytes={}, limit={}",
           key,
           JsonRpcServerHandler.brief(method),
           bytes,
           maxMessageBytes);
+      if (id != null) {
+        try {
+          conn.send(
+              codec.encodeResponse(
+                  JsonRpcResponse.failure(
+                      id, JsonRpcError.requestTooLarge(bytes, maxMessageBytes))));
+          log.warn(
+              "[ijsonrpc-server] oversized inbound call rejected, key={}, id={}, bytes={}, limit={}",
+              key,
+              id,
+              bytes,
+              maxMessageBytes);
+        } catch (Exception e) {
+          log.warn(
+              "[ijsonrpc-server] oversized inbound call error write failed, key={}, id={}, err={}",
+              key,
+              id,
+              e);
+        }
+      }
     } catch (Exception e) {
       log.warn(
           "[ijsonrpc-server] oversized inbound frame dropped (unparseable), key={}, bytes={}, limit={}, err={}",
@@ -221,6 +249,93 @@ public class JsonRpcServer {
 
   public void onNotify(BiConsumer<String, JsonRpcRequest> listener) {
     this.notifyListener = listener;
+  }
+
+  public void setCallExecutor(Executor callExecutor) {
+    if (callExecutor == null) {
+      throw new BadRequestException(
+          SystemErrorCode.INVALID_ARGUMENT,
+          "call executor must not be null: callExecutor=null; pass a non-null executor");
+    }
+    this.callExecutor = callExecutor;
+  }
+
+  public void onCall(JsonRpcCallListener listener) {
+    if (callExecutor == null) {
+      throw new InternalErrorException(
+          SystemErrorCode.ILLEGAL_STATE, "call executor must be set before onCall");
+    }
+    this.callListener = listener;
+  }
+
+  @SuppressWarnings("PMD.CloseResource")
+  void handleCall(String key, WebSocketSession session, JsonRpcRequest request) {
+    JsonRpcConnection conn = connections.get(key);
+    JsonRpcCallListener listener = callListener;
+    if (listener == null) {
+      writeCallResponse(
+          conn,
+          request,
+          JsonRpcResponse.failure(request.id(), JsonRpcError.methodNotFound(request.method())),
+          null);
+      return;
+    }
+    try {
+      callExecutor.execute(
+          () -> {
+            CompletableFuture<JsonRpcResponse> outcome;
+            try {
+              outcome = listener.onCall(key, session, request);
+            } catch (Exception e) {
+              outcome = CompletableFuture.failedFuture(e);
+            }
+            if (outcome == null) {
+              outcome =
+                  CompletableFuture.failedFuture(
+                      new InternalErrorException(
+                          SystemErrorCode.ILLEGAL_STATE, "onCall returned null"));
+            }
+            outcome.whenComplete(
+                (response, error) -> writeCallResponse(conn, request, response, error));
+          });
+    } catch (RejectedExecutionException e) {
+      log.warn("[ijsonrpc-server] call executor saturated, key={}, id={}", key, request.id());
+      writeCallResponse(conn, request, null, e);
+    }
+  }
+
+  private void writeCallResponse(
+      JsonRpcConnection conn, JsonRpcRequest request, JsonRpcResponse response, Throwable error) {
+    long id = request.id();
+    JsonRpcResponse effective =
+        (error == null && response != null)
+            ? response
+            : JsonRpcResponse.failure(
+                id,
+                JsonRpcError.internalError(
+                    error != null
+                        ? (error.getMessage() != null ? error.getMessage() : error.toString())
+                        : "onCall returned no response"));
+    String encoded =
+        codec.encodeResponse(new JsonRpcResponse(effective.result(), effective.error(), id));
+    String payload;
+    try {
+      JsonRpcMessageLimits.requireWithin(encoded, maxMessageBytes, "call response");
+      payload = encoded;
+    } catch (JsonRpcException tooLarge) {
+      payload =
+          codec.encodeResponse(
+              JsonRpcResponse.failure(
+                  id,
+                  JsonRpcError.responseTooLarge(
+                      JsonRpcMessageLimits.utf8Length(encoded), maxMessageBytes)));
+    }
+    try {
+      conn.send(payload);
+    } catch (Exception e) {
+      log.warn(
+          "[ijsonrpc-server] call response write failed, key={}, id={}, err={}", conn.key(), id, e);
+    }
   }
 
   public void setLateResultHandler(LateResultListener handler) {

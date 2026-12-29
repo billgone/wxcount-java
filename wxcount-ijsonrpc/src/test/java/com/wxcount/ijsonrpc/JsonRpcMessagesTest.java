@@ -60,6 +60,18 @@ class JsonRpcMessagesTest {
   }
 
   @Test
+  void applicationErrorPinsWireCodeAndCarriesData() {
+    Map<String, Object> data = Map.of("httpStatus", 409);
+    JsonRpcError error = JsonRpcError.applicationError("m", data);
+    assertThat(error.code()).isEqualTo(-32_000);
+    assertThat(error.message()).isEqualTo("m");
+    assertThat(error.data()).isEqualTo(data);
+    String wire =
+        new JsonRpcCodec(JacksonHelper.DEFAULT).encodeResponse(JsonRpcResponse.failure(1L, error));
+    assertThat(wire).contains("\"code\":-32000").contains("\"httpStatus\":409");
+  }
+
+  @Test
   void errorCodesAreRegisteredWithPrefixAndSegment() {
     for (IjsonrpcErrorCode c : IjsonrpcErrorCode.values()) {
       assertThat(c.modulePrefix()).isEqualTo("IJRPC");

@@ -19,6 +19,12 @@ public record JsonRpcError(int code, String message, Object data) {
 
   public static final int INTERNAL_ERROR = -32_603;
 
+  public static final int APPLICATION_ERROR = -32_000;
+
+  public static JsonRpcError applicationError(String message, Object data) {
+    return new JsonRpcError(APPLICATION_ERROR, message, data);
+  }
+
   public static final int RESPONSE_TOO_LARGE = -32_001;
 
   public static final int REQUEST_TOO_LARGE = -32_002;

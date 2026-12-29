@@ -50,7 +50,11 @@ public class JsonRpcServerHandler extends TextWebSocketHandler {
       } else {
         JsonRpcRequest request = server.codec().decodeRequest(payload);
         method = request.method();
-        routeNotify(key, session, request);
+        if (request.isNotification()) {
+          routeNotify(key, session, request);
+        } else {
+          routeCall(key, session, request);
+        }
       }
     } catch (Exception e) {
 
@@ -100,13 +104,6 @@ public class JsonRpcServerHandler extends TextWebSocketHandler {
   }
 
   private void routeNotify(String key, WebSocketSession session, JsonRpcRequest request) {
-    if (!request.isNotification()) {
-      log.warn(
-          "[ijsonrpc-server] unexpected call request from client, key={}, method={}",
-          key,
-          brief(request.method()));
-      return;
-    }
     if ("_ping".equals(request.method())) {
       server.handlePing(key, session);
       return;
@@ -132,6 +129,18 @@ public class JsonRpcServerHandler extends TextWebSocketHandler {
       log.debug("[ijsonrpc-server] notify routed, key={}, method={}", key, brief(request.method()));
     }
     listener.accept(key, request);
+  }
+
+  @SuppressWarnings("PMD.CloseResource")
+  private void routeCall(String key, WebSocketSession session, JsonRpcRequest request) {
+    if (!server.ownsConnection(key, session)) {
+      log.warn(
+          "[ijsonrpc-server] call from superseded/unknown connection dropped, key={}, method={}",
+          key,
+          brief(request.method()));
+      return;
+    }
+    server.handleCall(key, session, request);
   }
 
   @Override

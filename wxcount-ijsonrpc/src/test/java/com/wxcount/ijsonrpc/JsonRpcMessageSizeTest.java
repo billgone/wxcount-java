@@ -436,7 +436,8 @@ class JsonRpcMessageSizeTest {
   }
 
   @Test
-  void oversizedInboundCallFromClientGetsNoReplyAndNoListenerCallback() throws Exception {
+  void oversizedInboundCallFromClientGetsCompactRequestTooLargeAndNeverReachesListener()
+      throws Exception {
     WebSocketSession session = mockSession();
     JsonRpcServer server = serverWithSession(session);
     JsonRpcCodec codec = new JsonRpcCodec(JacksonHelper.DEFAULT);
@@ -449,7 +450,14 @@ class JsonRpcMessageSizeTest {
     assertThat(JsonRpcMessageLimits.utf8Length(oversizedCall)).isGreaterThan(LIMIT);
     server.handler().handleMessage(session, new TextMessage(oversizedCall));
 
-    verify(session, never()).sendMessage(any(TextMessage.class));
+    ArgumentCaptor<TextMessage> sent = ArgumentCaptor.forClass(TextMessage.class);
+    verify(session).sendMessage(sent.capture());
+    String payload = sent.getValue().getPayload();
+    assertThat(payload.getBytes(StandardCharsets.UTF_8).length).isLessThanOrEqualTo(LIMIT);
+    JsonRpcResponse response = codec.decodeResponse(payload);
+    assertThat(response.id()).isEqualTo(7L);
+    assertThat(response.error().code()).isEqualTo(JsonRpcError.REQUEST_TOO_LARGE);
+    assertThat(response.error().data()).isInstanceOf(Map.class);
     assertThat(notified).isEmpty();
   }
 
@@ -673,7 +681,11 @@ class JsonRpcMessageSizeTest {
             + "\"}}";
     server.handler().handleMessage(session, new TextMessage(requestWithResult));
     assertThat(lateResults).isEmpty();
-    verify(session, never()).sendMessage(any(TextMessage.class));
+    ArgumentCaptor<TextMessage> requestError = ArgumentCaptor.forClass(TextMessage.class);
+    verify(session).sendMessage(requestError.capture());
+    JsonRpcResponse rejected = server.codec().decodeResponse(requestError.getValue().getPayload());
+    assertThat(rejected.id()).isEqualTo(7L);
+    assertThat(rejected.error().code()).isEqualTo(JsonRpcError.REQUEST_TOO_LARGE);
 
     String notifyWithError =
         "{\"jsonrpc\":\"2.0\",\"method\":\"agent.register\",\"error\":{\"code\":-1,\"message\":\"x\"},\"params\":{\"data\":\""
@@ -681,13 +693,13 @@ class JsonRpcMessageSizeTest {
             + "\"}}";
     server.handler().handleMessage(session, new TextMessage(notifyWithError));
     assertThat(notified).isEmpty();
-    verify(session, never()).sendMessage(any(TextMessage.class));
+    verify(session, times(1)).sendMessage(any(TextMessage.class));
 
     String frameWithoutMethod =
         "{\"jsonrpc\":\"2.0\",\"params\":{\"data\":\"" + "中".repeat(200) + "\"}}";
     server.handler().handleMessage(session, new TextMessage(frameWithoutMethod));
     assertThat(lateResults).containsExactly(KEY + ":null:null");
-    verify(session, never()).sendMessage(any(TextMessage.class));
+    verify(session, times(1)).sendMessage(any(TextMessage.class));
   }
 
   @Test
