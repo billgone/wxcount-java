@@ -189,6 +189,16 @@ public class JsonRpcServer {
             JsonRpcResponse.failure(id, JsonRpcError.responseTooLarge(bytes, maxMessageBytes)));
         return;
       }
+      if (header.isGarbage()) {
+
+        log.warn(
+            "[ijsonrpc-server] oversized inbound frame dropped (neither request nor response), key={}, id={}, bytes={}, limit={}",
+            key,
+            id,
+            bytes,
+            maxMessageBytes);
+        return;
+      }
       String method = header.method();
       if (!ownsSession) {
         log.warn(

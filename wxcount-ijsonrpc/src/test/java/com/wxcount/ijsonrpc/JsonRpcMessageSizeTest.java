@@ -727,7 +727,13 @@ class JsonRpcMessageSizeTest {
     String frameWithoutMethod =
         "{\"jsonrpc\":\"2.0\",\"params\":{\"data\":\"" + "中".repeat(200) + "\"}}";
     server.handler().handleMessage(session, new TextMessage(frameWithoutMethod));
-    assertThat(lateResults).containsExactly(KEY + ":null:null");
+    assertThat(lateResults).isEmpty();
+    verify(session, times(1)).sendMessage(any(TextMessage.class));
+
+    String frameWithoutMethodButWithId =
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"params\":{\"data\":\"" + "中".repeat(200) + "\"}}";
+    server.handler().handleMessage(session, new TextMessage(frameWithoutMethodButWithId));
+    assertThat(lateResults).isEmpty();
     verify(session, times(1)).sendMessage(any(TextMessage.class));
   }
 

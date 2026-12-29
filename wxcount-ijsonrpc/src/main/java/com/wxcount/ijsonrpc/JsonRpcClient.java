@@ -656,6 +656,16 @@ public class JsonRpcClient {
             maxMessageBytes);
         return;
       }
+      if (header.isGarbage()) {
+
+        log.warn(
+            "[ijsonrpc-client] oversized inbound frame dropped (neither request nor response), sessionId={}, id={}, bytes={}, limit={}",
+            session.getId(),
+            header.id(),
+            bytes,
+            maxMessageBytes);
+        return;
+      }
       String method = header.method();
       Long id = header.id();
       if (id == null) {

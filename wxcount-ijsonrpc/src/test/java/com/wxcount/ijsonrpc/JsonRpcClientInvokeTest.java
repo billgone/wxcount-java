@@ -199,6 +199,28 @@ class JsonRpcClientInvokeTest {
   }
 
   @Test
+  void oversizedFrameWithoutMethodAndResultDoesNotFailMatchingPending() throws Exception {
+    WebSocketSession session = mockSession();
+    JsonRpcClient client = connectedClient(session);
+    try {
+      CompletableFuture<JsonRpcResponse> future = client.invoke("x.y", null, Duration.ofSeconds(5));
+      String oversized = "{\"jsonrpc\":\"2.0\",\"id\":1,\"foo\":\"" + "中".repeat(200) + "\"}";
+      assertThat(JsonRpcMessageLimits.utf8Length(oversized)).isGreaterThan(LIMIT);
+
+      assertThatCode(
+              () ->
+                  new JsonRpcClientHandler(client, Runnable::run)
+                      .handleTextMessage(session, new TextMessage(oversized)))
+          .doesNotThrowAnyException();
+
+      assertThat(future).isNotDone();
+      verify(session).sendMessage(any(TextMessage.class));
+    } finally {
+      client.shutdown();
+    }
+  }
+
+  @Test
   void completionCallbackRunsOnTheDeliveringThread() throws Exception {
     WebSocketSession session = mockSession();
     JsonRpcClient client = connectedClient(session);

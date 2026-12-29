@@ -73,7 +73,12 @@ public class JsonRpcCodec {
     return node.has("result") || node.has("error");
   }
 
-  record OversizedHeader(String method, Long id, boolean response) {}
+  record OversizedHeader(String method, Long id, boolean response) {
+
+    boolean isGarbage() {
+      return !response && method == null;
+    }
+  }
 
   OversizedHeader parseOversizedHeader(String json) {
     if (StringHelper.isBlank(json)) {
@@ -140,7 +145,7 @@ public class JsonRpcCodec {
       if (hasVersion && !JsonRpcRequest.V2_0.equals(version)) {
         throw invalidRequest("unsupported jsonrpc version");
       }
-      return new OversizedHeader(method, id, !hasMethod);
+      return new OversizedHeader(method, id, !hasMethod && (hasResult || hasError));
     } catch (JacksonException e) {
       throw new JsonRpcException(new JsonRpcError(JsonRpcError.PARSE_ERROR, "parse error", null));
     }
