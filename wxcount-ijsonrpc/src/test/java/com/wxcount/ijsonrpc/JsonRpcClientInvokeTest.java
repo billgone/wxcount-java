@@ -4,7 +4,13 @@
  */
 package com.wxcount.ijsonrpc;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import com.wxcount.common.error.SystemErrorCode;
 import com.wxcount.common.exception.BadRequestException;
+import com.wxcount.common.exception.InternalErrorException;
 import com.wxcount.common.json.JacksonHelper;
 import java.io.IOException;
 import java.net.URI;
@@ -21,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 
@@ -137,18 +144,50 @@ class JsonRpcClientInvokeTest {
     WebSocketSession session = mockSession();
     JsonRpcClient client = connectedClient(session);
     try {
+      assertThatThrownBy(() -> client.invoke(null, null, Duration.ofSeconds(1)))
+          .isInstanceOf(BadRequestException.class)
+          .hasMessageContaining("method must not be blank")
+          .hasMessageContaining("method=null")
+          .hasMessageContaining("provide a non-blank method name");
       assertThatThrownBy(() -> client.invoke(" ", null, Duration.ofSeconds(1)))
-          .isInstanceOf(BadRequestException.class);
+          .isInstanceOf(BadRequestException.class)
+          .hasMessageContaining("method must not be blank")
+          .hasMessageContaining("method= ")
+          .hasMessageContaining("provide a non-blank method name");
       assertThatThrownBy(() -> client.invoke("x.y", null, null))
-          .isInstanceOf(BadRequestException.class);
+          .isInstanceOf(BadRequestException.class)
+          .hasMessageContaining("timeout must be positive")
+          .hasMessageContaining("timeout=null")
+          .hasMessageContaining("provide a positive timeout");
       assertThatThrownBy(() -> client.invoke("x.y", null, Duration.ZERO))
-          .isInstanceOf(BadRequestException.class);
+          .isInstanceOf(BadRequestException.class)
+          .hasMessageContaining("timeout must be positive")
+          .hasMessageContaining("timeout=PT0S")
+          .hasMessageContaining("provide a positive timeout");
       assertThatThrownBy(() -> client.invoke("x.y", null, Duration.ofMillis(-1)))
-          .isInstanceOf(BadRequestException.class);
+          .isInstanceOf(BadRequestException.class)
+          .hasMessageContaining("timeout must be positive")
+          .hasMessageContaining("timeout=PT-0.001S")
+          .hasMessageContaining("provide a positive timeout");
       verify(session, never()).sendMessage(any(TextMessage.class));
     } finally {
       client.shutdown();
     }
+  }
+
+  @Test
+  void invokeAfterShutdownThrowsIllegalState() {
+    JsonRpcClient client =
+        new JsonRpcClient(JacksonHelper.DEFAULT, new JsonRpcDispatcher(), Runnable::run);
+    client.shutdown();
+
+    assertThatThrownBy(() -> client.invoke("x.y", null, Duration.ofSeconds(5)))
+        .isInstanceOf(InternalErrorException.class)
+        .satisfies(
+            thrown ->
+                assertThat(((InternalErrorException) thrown).getErrorCode())
+                    .isEqualTo(SystemErrorCode.ILLEGAL_STATE))
+        .hasMessageContaining("client already shut down");
   }
 
   @Test
@@ -276,6 +315,34 @@ class JsonRpcClientInvokeTest {
       client.handleIncoming(session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"current\"}");
       assertThat(future.get(1, TimeUnit.SECONDS).result()).isEqualTo("current");
     } finally {
+      client.shutdown();
+    }
+  }
+
+  @Test
+  void staleAndUnmatchedResponsesWarnWithSessionId() throws Exception {
+    WebSocketSession session = mockSession();
+    WebSocketSession staleSession = mockSession();
+    when(staleSession.getId()).thenReturn("stale-session");
+    JsonRpcClient client = connectedClient(session);
+    Logger logger = (Logger) LoggerFactory.getLogger(JsonRpcClient.class);
+    ListAppender<ILoggingEvent> logs = new ListAppender<>();
+    logs.start();
+    logger.addAppender(logs);
+    try {
+      client.handleIncoming(staleSession, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"stale\"}");
+      client.handleIncoming(session, "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":\"late\"}");
+
+      assertThat(
+              logs.list.stream()
+                  .filter(event -> event.getLevel() == Level.WARN)
+                  .map(ILoggingEvent::getFormattedMessage)
+                  .toList())
+          .contains(
+              "[ijsonrpc-client] stale response ignored, sessionId=stale-session",
+              "[ijsonrpc-client] unmatched response dropped, sessionId=session-1, id=99");
+    } finally {
+      logger.detachAppender(logs);
       client.shutdown();
     }
   }

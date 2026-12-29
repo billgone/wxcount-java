@@ -474,12 +474,18 @@ public class JsonRpcClient {
 
   @SuppressWarnings("PMD.CloseResource")
   public CompletableFuture<JsonRpcResponse> invoke(String method, Object params, Duration timeout) {
+    if (stopped.get()) {
+      throw new InternalErrorException(SystemErrorCode.ILLEGAL_STATE, "client already shut down");
+    }
     if (method == null || method.isBlank()) {
-      throw new BadRequestException(SystemErrorCode.INVALID_ARGUMENT, "method must not be blank");
+      throw new BadRequestException(
+          SystemErrorCode.INVALID_ARGUMENT,
+          "method must not be blank: method=" + method + "; provide a non-blank method name");
     }
     if (timeout == null || timeout.isZero() || timeout.isNegative()) {
       throw new BadRequestException(
-          SystemErrorCode.INVALID_ARGUMENT, "timeout must be positive: " + timeout);
+          SystemErrorCode.INVALID_ARGUMENT,
+          "timeout must be positive: timeout=" + timeout + "; provide a positive timeout");
     }
     WebSocketSession current = this.session;
     if (current == null || !current.isOpen()) {
@@ -655,14 +661,15 @@ public class JsonRpcClient {
   @SuppressWarnings({"PMD.CompareObjectsWithEquals", "PMD.CloseResource"})
   private void handleResponse(WebSocketSession session, String payload) {
     if (session != this.session) {
-      if (log.isDebugEnabled()) {
-        log.debug("[ijsonrpc-client] stale response ignored, sessionId={}", session.getId());
-      }
+      log.warn("[ijsonrpc-client] stale response ignored, sessionId={}", session.getId());
       return;
     }
     JsonRpcResponse response = codec.decodeResponse(payload);
     if (!pending.complete(response)) {
-      log.warn("[ijsonrpc-client] unmatched response dropped, id={}", response.id());
+      log.warn(
+          "[ijsonrpc-client] unmatched response dropped, sessionId={}, id={}",
+          session.getId(),
+          response.id());
     }
   }
 
