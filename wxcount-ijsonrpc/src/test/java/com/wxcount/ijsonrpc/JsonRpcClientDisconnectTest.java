@@ -8,10 +8,14 @@ import com.wxcount.common.exception.InternalErrorException;
 import com.wxcount.common.json.JacksonHelper;
 import java.io.IOException;
 import java.net.URI;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.springframework.web.socket.CloseStatus;
@@ -228,6 +232,156 @@ class JsonRpcClientDisconnectTest {
     client.notify("probe.method", null);
     verify(renewed).sendMessage(any());
     client.shutdown();
+  }
+
+  @Test
+  void disconnectClosesSessionFailsInflightAndSchedulesReconnect() throws Exception {
+    ScriptedWebSocketClient wsClient = new ScriptedWebSocketClient();
+    WebSocketSession session = openSession(wsClient, "sess-1");
+    JsonRpcClient client = newClient(wsClient, new ReconnectPolicy(1, 1));
+    client.connect(URI_ENDPOINT, AUTH);
+    wsClient.awaitExecute(1);
+    CompletableFuture<JsonRpcResponse> inflight = client.invoke("x.y", null, Duration.ofSeconds(5));
+
+    client.disconnect();
+
+    verify(session).close(CloseStatus.GOING_AWAY);
+    assertConnectionFailed(inflight);
+    wsClient.awaitExecute(2);
+    assertThatCode(() -> client.notify("probe.method", null)).doesNotThrowAnyException();
+    client.shutdown();
+  }
+
+  @Test
+  void disconnectWithoutConnectionIsNoOp() {
+    ScriptedWebSocketClient wsClient = new ScriptedWebSocketClient();
+    JsonRpcClient client = newClient(wsClient, new ReconnectPolicy(1, 1));
+    try {
+      assertThatCode(client::disconnect).doesNotThrowAnyException();
+      assertThat(wsClient.executeCount.get()).isZero();
+    } finally {
+      client.shutdown();
+    }
+  }
+
+  @Test
+  void connectionClosedFailsInflightAndNotifiesListener() throws Exception {
+    ScriptedWebSocketClient wsClient = new ScriptedWebSocketClient();
+    WebSocketSession session = openSession(wsClient, "sess-1");
+    JsonRpcClient client = newClient(wsClient, new ReconnectPolicy(60_000, 60_000));
+    client.connect(URI_ENDPOINT, AUTH);
+    wsClient.awaitExecute(1);
+    CompletableFuture<JsonRpcResponse> inflight = client.invoke("x.y", null, Duration.ofSeconds(5));
+    AtomicInteger notifications = new AtomicInteger();
+    client.onDisconnected(notifications::incrementAndGet);
+
+    new JsonRpcClientHandler(client, Runnable::run)
+        .afterConnectionClosed(session, CloseStatus.GOING_AWAY);
+
+    assertConnectionFailed(inflight);
+    assertThat(notifications.get()).isOne();
+    client.shutdown();
+  }
+
+  @Test
+  void disconnectListenerRunsAfterSessionIsClearedAndBeforeReconnect() throws Exception {
+    ScriptedWebSocketClient wsClient = new ScriptedWebSocketClient();
+    WebSocketSession session = openSession(wsClient, "sess-1");
+    JsonRpcClient client = newClient(wsClient, new ReconnectPolicy(100, 100));
+    client.connect(URI_ENDPOINT, AUTH);
+    wsClient.awaitExecute(1);
+    List<String> events = new ArrayList<>();
+    CompletableFuture<JsonRpcResponse> inflight = client.invoke("x.y", null, Duration.ofSeconds(5));
+    inflight.whenComplete((response, error) -> events.add("invoke-failed"));
+    client.onDisconnected(
+        () -> {
+          events.add("disconnected");
+          assertThatThrownBy(client.invoke("x.y", null, Duration.ofSeconds(5))::join)
+              .hasCauseInstanceOf(JsonRpcException.class)
+              .satisfies(
+                  thrown ->
+                      assertThat(((JsonRpcException) thrown.getCause()).getErrorCode())
+                          .isEqualTo(IjsonrpcErrorCode.NO_CONNECTION));
+          assertThat(wsClient.executeCount.get()).isOne();
+        });
+
+    new JsonRpcClientHandler(client, Runnable::run)
+        .afterConnectionClosed(session, CloseStatus.GOING_AWAY);
+
+    assertThat(events).containsExactly("invoke-failed", "disconnected");
+    assertThat(wsClient.executeCount.get()).isOne();
+    wsClient.awaitExecute(2);
+    client.shutdown();
+  }
+
+  @Test
+  void throwingDisconnectListenerIsContained() throws Exception {
+    ScriptedWebSocketClient wsClient = new ScriptedWebSocketClient();
+    WebSocketSession session = openSession(wsClient, "sess-1");
+    JsonRpcClient client = newClient(wsClient, new ReconnectPolicy(1, 1));
+    client.connect(URI_ENDPOINT, AUTH);
+    wsClient.awaitExecute(1);
+    client.onDisconnected(
+        () -> {
+          throw new IllegalStateException("listener failed");
+        });
+
+    assertThatCode(
+            () ->
+                new JsonRpcClientHandler(client, Runnable::run)
+                    .afterConnectionClosed(session, CloseStatus.GOING_AWAY))
+        .doesNotThrowAnyException();
+
+    wsClient.awaitExecute(2);
+    client.shutdown();
+  }
+
+  @Test
+  void staleDisconnectDoesNotNotifyListener() throws Exception {
+    ScriptedWebSocketClient wsClient = new ScriptedWebSocketClient();
+    WebSocketSession oldSession = openSession(wsClient, "sess-old");
+    WebSocketSession newSession = openSession(wsClient, "sess-new");
+    JsonRpcClient client = newClient(wsClient, new ReconnectPolicy(1, 1));
+    client.connect(URI_ENDPOINT, AUTH);
+    wsClient.awaitExecute(1);
+    JsonRpcClientHandler handler = new JsonRpcClientHandler(client, Runnable::run);
+    handler.afterConnectionClosed(oldSession, CloseStatus.GOING_AWAY);
+    wsClient.awaitExecute(2);
+    AtomicInteger notifications = new AtomicInteger();
+    client.onDisconnected(notifications::incrementAndGet);
+
+    handler.afterConnectionClosed(oldSession, CloseStatus.GOING_AWAY);
+    Thread.sleep(150);
+
+    assertThat(notifications.get()).isZero();
+    verify(newSession, never()).close(any());
+    client.shutdown();
+  }
+
+  @Test
+  void shutdownFailsInflightWithoutNotifyingListener() throws Exception {
+    ScriptedWebSocketClient wsClient = new ScriptedWebSocketClient();
+    WebSocketSession session = openSession(wsClient, "sess-1");
+    JsonRpcClient client = newClient(wsClient, new ReconnectPolicy(1, 1));
+    client.connect(URI_ENDPOINT, AUTH);
+    wsClient.awaitExecute(1);
+    CompletableFuture<JsonRpcResponse> inflight = client.invoke("x.y", null, Duration.ofSeconds(5));
+    AtomicInteger notifications = new AtomicInteger();
+    client.onDisconnected(notifications::incrementAndGet);
+
+    client.shutdown();
+
+    assertConnectionFailed(inflight);
+    assertThat(notifications.get()).isZero();
+  }
+
+  private static void assertConnectionFailed(CompletableFuture<JsonRpcResponse> future) {
+    assertThatThrownBy(future::join)
+        .hasCauseInstanceOf(JsonRpcException.class)
+        .satisfies(
+            thrown ->
+                assertThat(((JsonRpcException) thrown.getCause()).getErrorCode())
+                    .isEqualTo(IjsonrpcErrorCode.CONNECTION_FAILED));
   }
 
   @Test

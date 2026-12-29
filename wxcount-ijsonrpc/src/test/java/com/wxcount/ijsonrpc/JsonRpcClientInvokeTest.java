@@ -121,6 +121,71 @@ class JsonRpcClientInvokeTest {
   }
 
   @Test
+  void oversizedResponseFailsMatchingPendingOnTheReadingThread() throws Exception {
+    WebSocketSession session = mockSession();
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    CountDownLatch occupied = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    JsonRpcClient client = connectedClient(session, new JsonRpcDispatcher(), executor);
+    try {
+      executor.execute(
+          () -> {
+            occupied.countDown();
+            try {
+              release.await();
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+          });
+      assertThat(occupied.await(1, TimeUnit.SECONDS)).isTrue();
+      CompletableFuture<JsonRpcResponse> future = client.invoke("x.y", null, Duration.ofSeconds(5));
+      String oversized = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"" + "中".repeat(200) + "\"}";
+      assertThat(JsonRpcMessageLimits.utf8Length(oversized)).isGreaterThan(LIMIT);
+
+      new JsonRpcClientHandler(client, executor)
+          .handleTextMessage(session, new TextMessage(oversized));
+
+      assertThatThrownBy(() -> future.get(1, TimeUnit.SECONDS))
+          .satisfies(
+              thrown -> {
+                JsonRpcException failure = failureCode(thrown);
+                assertThat(failure.getErrorCode()).isEqualTo(IjsonrpcErrorCode.RESPONSE_TOO_LARGE);
+                assertThat(failure.messageBytes())
+                    .isEqualTo(JsonRpcMessageLimits.utf8Length(oversized))
+                    .isGreaterThan(LIMIT);
+                assertThat(failure.messageLimit()).isEqualTo(LIMIT);
+              });
+      ArgumentCaptor<TextMessage> sent = ArgumentCaptor.forClass(TextMessage.class);
+      verify(session).sendMessage(sent.capture());
+      assertThat(sent.getValue().getPayload()).contains("\"method\":\"x.y\"").doesNotContain("中");
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+      client.shutdown();
+    }
+  }
+
+  @Test
+  void oversizedResponseWithoutPendingOnlyWarns() throws Exception {
+    WebSocketSession session = mockSession();
+    JsonRpcClient client = connectedClient(session);
+    try {
+      String oversized = "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":\"" + "中".repeat(200) + "\"}";
+      assertThat(JsonRpcMessageLimits.utf8Length(oversized)).isGreaterThan(LIMIT);
+
+      assertThatCode(
+              () ->
+                  new JsonRpcClientHandler(client, Runnable::run)
+                      .handleTextMessage(session, new TextMessage(oversized)))
+          .doesNotThrowAnyException();
+
+      verify(session, never()).sendMessage(any(TextMessage.class));
+    } finally {
+      client.shutdown();
+    }
+  }
+
+  @Test
   void completionCallbackRunsOnTheDeliveringThread() throws Exception {
     WebSocketSession session = mockSession();
     JsonRpcClient client = connectedClient(session);

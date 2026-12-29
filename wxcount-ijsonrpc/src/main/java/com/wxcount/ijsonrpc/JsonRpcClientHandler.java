@@ -32,7 +32,11 @@ public class JsonRpcClientHandler extends TextWebSocketHandler {
   protected void handleTextMessage(WebSocketSession session, TextMessage message) {
     String payload = message.getPayload();
     if (JsonRpcMessageLimits.exceeds(payload, client.maxMessageBytes())) {
-      submit(() -> client.handleOversizedInbound(session, payload), session);
+      if (client.isResponseShaped(payload)) {
+        client.handleOversizedInbound(session, payload);
+      } else {
+        submit(() -> client.handleOversizedInbound(session, payload), session);
+      }
       return;
     }
     if (isControlFrame(payload)) {

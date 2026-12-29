@@ -64,6 +64,9 @@ public class JsonRpcClient {
   private volatile Runnable connectedListener;
 
   @SuppressWarnings("PMD.AvoidUsingVolatile")
+  private volatile Runnable disconnectedListener;
+
+  @SuppressWarnings("PMD.AvoidUsingVolatile")
   private volatile WebSocketSession session;
 
   @SuppressWarnings("PMD.AvoidUsingVolatile")
@@ -191,6 +194,22 @@ public class JsonRpcClient {
 
   public void onConnected(Runnable listener) {
     this.connectedListener = listener;
+  }
+
+  public void onDisconnected(Runnable listener) {
+    this.disconnectedListener = listener;
+  }
+
+  @SuppressWarnings("PMD.CloseResource")
+  public void disconnect() {
+    WebSocketSession current = this.session;
+    if (current == null) {
+      return;
+    }
+    log.info(
+        "[ijsonrpc-client] disconnect requested, closing session, sessionId={}", current.getId());
+    closeQuietly(current);
+    handleDisconnect(current);
   }
 
   public void connect(URI uri, String authorizationHeader) {
@@ -332,6 +351,8 @@ public class JsonRpcClient {
     try {
       current = this.session;
       this.session = null;
+      pending.failAll(
+          new JsonRpcException(IjsonrpcErrorCode.CONNECTION_FAILED, "client shut down"));
     } finally {
       sessionLock.unlock();
     }
@@ -370,12 +391,26 @@ public class JsonRpcClient {
         return;
       }
       this.session = null;
+      pending.failAll(new JsonRpcException(IjsonrpcErrorCode.CONNECTION_FAILED, "disconnected"));
+      notifyDisconnected();
     } finally {
       sessionLock.unlock();
     }
     URI uri = this.lastUri;
     log.info("[ijsonrpc-client] connection lost, reconnect scheduled, uri={}", uri);
     scheduleReconnect();
+  }
+
+  private void notifyDisconnected() {
+    Runnable listener = disconnectedListener;
+    if (listener == null) {
+      return;
+    }
+    try {
+      listener.run();
+    } catch (RuntimeException e) {
+      log.warn("[ijsonrpc-client] onDisconnected listener threw, err={}", e);
+    }
   }
 
   private void cancelPendingReconnect() {
@@ -582,8 +617,26 @@ public class JsonRpcClient {
     try {
       JsonRpcCodec.OversizedHeader header = codec.parseOversizedHeader(payload);
       if (header.response()) {
+        Long id = header.id();
+        JsonRpcException failure =
+            new JsonRpcException(
+                IjsonrpcErrorCode.RESPONSE_TOO_LARGE,
+                "inbound response too large: bytes=" + bytes + ", limit=" + maxMessageBytes,
+                bytes,
+                maxMessageBytes);
+        if (session == this.session && id != null && pending.fail(id, failure)) {
+          log.warn(
+              "[ijsonrpc-client] oversized response failed pending, sessionId={}, id={}, bytes={}, limit={}",
+              session.getId(),
+              id,
+              bytes,
+              maxMessageBytes);
+          return;
+        }
         log.warn(
-            "[ijsonrpc-client] oversized response-shaped frame dropped, bytes={}, limit={}",
+            "[ijsonrpc-client] oversized response-shaped frame dropped, sessionId={}, id={}, bytes={}, limit={}",
+            session.getId(),
+            id,
             bytes,
             maxMessageBytes);
         return;
