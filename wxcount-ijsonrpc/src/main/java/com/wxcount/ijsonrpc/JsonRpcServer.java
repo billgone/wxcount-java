@@ -333,13 +333,17 @@ public class JsonRpcServer {
   private void writeCallResponse(
       JsonRpcConnection conn, JsonRpcRequest request, JsonRpcResponse response, Throwable error) {
     long id = request.id();
+
     JsonRpcResponse effective =
         error != null
             ? JsonRpcResponse.failure(
                 id,
                 JsonRpcError.internalError(
                     error.getMessage() != null ? error.getMessage() : error.toString()))
-            : response;
+            : response != null
+                ? response
+                : JsonRpcResponse.failure(
+                    id, JsonRpcError.internalError("onCall returned no response"));
     String payload = encodeCallResponse(conn, request, effective);
     try {
       conn.send(payload);

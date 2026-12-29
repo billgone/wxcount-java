@@ -399,6 +399,31 @@ class JsonRpcClientDisconnectTest {
   }
 
   @Test
+  void shutdownInsideSupersedingFailureCallbackDiscardsTheNewSession() throws Exception {
+    ScriptedWebSocketClient wsClient = new ScriptedWebSocketClient();
+    WebSocketSession oldSession = openSession(wsClient, "sess-old");
+    JsonRpcClient client = newClient(wsClient, new ReconnectPolicy(60_000, 60_000));
+    AtomicInteger connectedNotifications = new AtomicInteger();
+    client.onConnected(connectedNotifications::incrementAndGet);
+    client.connect(URI_ENDPOINT, AUTH);
+    wsClient.awaitExecute(1);
+    assertThat(connectedNotifications.get()).isOne();
+    CompletableFuture<JsonRpcResponse> inflight =
+        client.invoke("x.y", null, Duration.ofSeconds(30));
+    inflight.whenComplete((response, error) -> client.shutdown());
+
+    when(oldSession.isOpen()).thenReturn(false);
+    WebSocketSession newSession = openSession(wsClient, "sess-new");
+    client.connect(URI_ENDPOINT, AUTH);
+
+    assertThatThrownBy(() -> inflight.get(1, TimeUnit.SECONDS))
+        .satisfies(thrown -> assertThat(thrown.getCause()).hasMessage("superseded"));
+    assertThat(client.connectionToken()).as("停机后不得采纳 B").isNull();
+    verify(newSession).close(any(CloseStatus.class));
+    assertThat(connectedNotifications.get()).as("onConnected 不得在停机后触发").isOne();
+  }
+
+  @Test
   void shutdownFailsInflightWithoutNotifyingListener() throws Exception {
     ScriptedWebSocketClient wsClient = new ScriptedWebSocketClient();
     WebSocketSession session = openSession(wsClient, "sess-1");

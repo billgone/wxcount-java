@@ -198,7 +198,7 @@ class JsonRpcServerCallTest {
   }
 
   @Test
-  void listenerFailuresAreWarnedWithStackTraceKeyMethodAndId() throws Exception {
+  void listenerFailuresAreLoggedAtErrorWithStackTraceKeyMethodAndId() throws Exception {
     JsonRpcServer server = new JsonRpcServer(JacksonHelper.DEFAULT, SILENCE);
     CompletableFuture<JsonRpcResponse> outcome = new CompletableFuture<>();
     server.setCallExecutor(Runnable::run);
@@ -258,7 +258,7 @@ class JsonRpcServerCallTest {
   }
 
   @Test
-  void listenerErrorIsAnsweredWithInternalErrorAndWarned() throws Exception {
+  void listenerErrorIsAnsweredWithInternalErrorAndLoggedAtError() throws Exception {
     JsonRpcServer server = new JsonRpcServer(JacksonHelper.DEFAULT, SILENCE);
     server.setCallExecutor(Runnable::run);
     server.onCall(
@@ -326,7 +326,7 @@ class JsonRpcServerCallTest {
   }
 
   @Test
-  void unencodableCallResultIsAnsweredWithCompactInternalErrorAndWarned() throws Exception {
+  void unencodableCallResultIsAnsweredWithCompactInternalErrorAndLoggedAtError() throws Exception {
     JsonRpcServer server = new JsonRpcServer(JacksonHelper.DEFAULT, SILENCE);
     ArrayDeque<Runnable> queue = new ArrayDeque<>();
     server.setCallExecutor(queue::add);

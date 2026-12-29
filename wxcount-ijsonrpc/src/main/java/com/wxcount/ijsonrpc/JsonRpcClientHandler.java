@@ -45,14 +45,14 @@ public class JsonRpcClientHandler extends TextWebSocketHandler {
       frame = client.codec().readTree(payload);
     } catch (RuntimeException unparseable) {
 
-      client.warnInboundFailure(payload, unparseable);
+      client.warnInboundFailure(payload.length(), unparseable);
       return;
     }
     if (client.codec().isResponse(frame)) {
-      client.handleIncoming(session, payload, frame);
+      client.handleIncoming(session, payload.length(), frame);
       return;
     }
-    submit(() -> client.handleIncoming(session, payload, frame), session);
+    submit(() -> client.handleIncoming(session, payload.length(), frame), session);
   }
 
   private void routeOversized(WebSocketSession session, String payload) {

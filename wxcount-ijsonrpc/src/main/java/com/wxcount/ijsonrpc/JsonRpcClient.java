@@ -304,11 +304,15 @@ public class JsonRpcClient {
         if (this.session != null) {
 
           failInflightOfSupersededSession();
-        }
-        this.session = established;
 
-        reconnectAttempt.set(0);
-        cancelPendingReconnect();
+          stoppedNow = stopped.get();
+        }
+        if (!stoppedNow) {
+          this.session = established;
+
+          reconnectAttempt.set(0);
+          cancelPendingReconnect();
+        }
       }
     } finally {
       sessionLock.unlock();
@@ -752,13 +756,13 @@ public class JsonRpcClient {
     try {
       frame = codec.readTree(payload);
     } catch (Exception unparseable) {
-      warnInboundFailure(payload, unparseable);
+      warnInboundFailure(payload.length(), unparseable);
       return;
     }
-    handleIncoming(session, payload, frame);
+    handleIncoming(session, payload.length(), frame);
   }
 
-  void handleIncoming(WebSocketSession session, String payload, JsonNode frame) {
+  void handleIncoming(WebSocketSession session, int payloadLength, JsonNode frame) {
     try {
       if (codec.isResponse(frame)) {
         handleResponse(session, frame);
@@ -771,14 +775,14 @@ public class JsonRpcClient {
         handleCall(session, request);
       }
     } catch (Exception e) {
-      warnInboundFailure(payload, e);
+      warnInboundFailure(payloadLength, e);
     }
   }
 
-  void warnInboundFailure(String payload, Exception cause) {
+  void warnInboundFailure(int payloadLength, Exception cause) {
     log.warn(
         "[ijsonrpc-client] inbound message failed, length={}, err={}",
-        payload.length(),
+        payloadLength,
         JsonRpcServerHandler.summarize(cause));
   }
 
