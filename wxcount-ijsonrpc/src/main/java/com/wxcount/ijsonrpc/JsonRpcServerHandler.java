@@ -133,14 +133,15 @@ public class JsonRpcServerHandler extends TextWebSocketHandler {
 
   @SuppressWarnings("PMD.CloseResource")
   private void routeCall(String key, WebSocketSession session, JsonRpcRequest request) {
-    if (!server.ownsConnection(key, session)) {
+    JsonRpcConnection conn = server.ownedConnection(key, session);
+    if (conn == null) {
       log.warn(
           "[ijsonrpc-server] call from superseded/unknown connection dropped, key={}, method={}",
           key,
           brief(request.method()));
       return;
     }
-    server.handleCall(key, session, request);
+    server.handleCall(conn, session, request);
   }
 
   @Override

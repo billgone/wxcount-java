@@ -29,6 +29,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -459,6 +460,34 @@ class JsonRpcMessageSizeTest {
     assertThat(response.error().code()).isEqualTo(JsonRpcError.REQUEST_TOO_LARGE);
     assertThat(response.error().data()).isInstanceOf(Map.class);
     assertThat(notified).isEmpty();
+  }
+
+  @Test
+  void oversizedInboundCallWriteFailureOnlyWarnsAndStillAttemptsOldSession() throws Exception {
+    WebSocketSession session = mockSession();
+    JsonRpcServer server = serverWithSession(session);
+    doThrow(new java.io.IOException("closed")).when(session).sendMessage(any(TextMessage.class));
+    String oversizedCall =
+        new JsonRpcCodec(JacksonHelper.DEFAULT)
+            .encodeRequest(
+                JsonRpcRequest.call("agent.register", Map.of("data", "中".repeat(200)), 7L));
+    Logger serverLogger = (Logger) LoggerFactory.getLogger(JsonRpcServer.class);
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    serverLogger.addAppender(appender);
+    try {
+      server.handler().handleMessage(session, new TextMessage(oversizedCall));
+
+      verify(session).sendMessage(any(TextMessage.class));
+      assertThat(
+              appender.list.stream()
+                  .map(ILoggingEvent::getFormattedMessage)
+                  .filter(message -> message.contains("oversized inbound call error write failed"))
+                  .count())
+          .isEqualTo(1);
+    } finally {
+      serverLogger.detachAppender(appender);
+    }
   }
 
   @Test

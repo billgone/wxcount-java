@@ -4,6 +4,9 @@
  */
 package com.wxcount.ijsonrpc;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.wxcount.common.exception.BadRequestException;
 import com.wxcount.common.exception.InternalErrorException;
 import com.wxcount.common.json.JacksonHelper;
@@ -19,6 +22,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 
@@ -52,6 +56,14 @@ class JsonRpcServerCallTest {
     WebSocketSession session = mockSession(key);
     server.handler().afterConnectionEstablished(session);
     return session;
+  }
+
+  private static WebSocketSession openSessionUnchecked(JsonRpcServer server, String key) {
+    try {
+      return openSession(server, key);
+    } catch (Exception e) {
+      throw new AssertionError(e);
+    }
   }
 
   private static void push(JsonRpcServer server, WebSocketSession session) throws Exception {
@@ -196,6 +208,36 @@ class JsonRpcServerCallTest {
   }
 
   @Test
+  void listenerCompletingNullResponseMapsToInternalError() throws Exception {
+    JsonRpcServer server = new JsonRpcServer(JacksonHelper.DEFAULT, SILENCE);
+    server.setCallExecutor(Runnable::run);
+    server.onCall((key, session, request) -> CompletableFuture.completedFuture(null));
+    WebSocketSession session = openSession(server, "agent-1");
+
+    push(server, session);
+
+    JsonRpcResponse response = onlyResponse(server, session);
+    assertThat(response.error().code()).isEqualTo(JsonRpcError.INTERNAL_ERROR);
+    assertThat(response.error().message()).isEqualTo("onCall returned no response");
+  }
+
+  @Test
+  void listenerThrowingWithoutMessageUsesExceptionToString() throws Exception {
+    JsonRpcServer server = new JsonRpcServer(JacksonHelper.DEFAULT, SILENCE);
+    server.setCallExecutor(Runnable::run);
+    server.onCall(
+        (key, session, request) -> {
+          throw new IllegalStateException();
+        });
+    WebSocketSession session = openSession(server, "agent-1");
+
+    push(server, session);
+
+    assertThat(onlyResponse(server, session).error().message())
+        .isEqualTo("java.lang.IllegalStateException");
+  }
+
+  @Test
   void oversizedCallResponseIsReplacedByCompactResponseTooLarge() throws Exception {
     int limit = 512;
     JsonRpcServer server = new JsonRpcServer(JacksonHelper.DEFAULT, SILENCE, limit);
@@ -331,6 +373,66 @@ class JsonRpcServerCallTest {
   }
 
   @Test
+  void supersedingBetweenOwnershipCheckAndCaptureWritesOnlyOldConnection() throws Exception {
+    AtomicReference<WebSocketSession> replacement = new AtomicReference<>();
+    JsonRpcServer server =
+        new JsonRpcServer(JacksonHelper.DEFAULT, SILENCE) {
+          @Override
+          JsonRpcConnection ownedConnection(String key, WebSocketSession session) {
+            JsonRpcConnection conn = super.ownedConnection(key, session);
+            if (conn != null) {
+              replacement.set(openSessionUnchecked(this, key));
+            }
+            return conn;
+          }
+        };
+    server.setCallExecutor(Runnable::run);
+    AtomicReference<WebSocketSession> listenerSession = new AtomicReference<>();
+    server.onCall(
+        (key, session, request) -> {
+          listenerSession.set(session);
+          return CompletableFuture.completedFuture(JsonRpcResponse.success(9L, "ok"));
+        });
+    WebSocketSession oldSession = openSession(server, "agent-1");
+
+    push(server, oldSession);
+
+    ArgumentCaptor<TextMessage> oldSent = ArgumentCaptor.forClass(TextMessage.class);
+    verify(oldSession).sendMessage(oldSent.capture());
+    assertThat(server.codec().decodeResponse(oldSent.getValue().getPayload()).result())
+        .isEqualTo("ok");
+    assertThat(listenerSession.get()).isSameAs(oldSession);
+    verify(replacement.get(), never()).sendMessage(any(TextMessage.class));
+  }
+
+  @Test
+  void disconnectBetweenOwnershipCheckAndCaptureStillWritesOnlyOldConnection() throws Exception {
+    JsonRpcServer server =
+        new JsonRpcServer(JacksonHelper.DEFAULT, SILENCE) {
+          @Override
+          JsonRpcConnection ownedConnection(String key, WebSocketSession session) {
+            JsonRpcConnection conn = super.ownedConnection(key, session);
+            if (conn != null) {
+              handler()
+                  .afterConnectionClosed(
+                      session, org.springframework.web.socket.CloseStatus.NORMAL);
+            }
+            return conn;
+          }
+        };
+    server.setCallExecutor(Runnable::run);
+    WebSocketSession oldSession = openSession(server, "agent-1");
+
+    push(server, oldSession);
+
+    ArgumentCaptor<TextMessage> sent = ArgumentCaptor.forClass(TextMessage.class);
+    verify(oldSession).sendMessage(sent.capture());
+    JsonRpcResponse response = server.codec().decodeResponse(sent.getValue().getPayload());
+    assertThat(response.id()).isEqualTo(9L);
+    assertThat(response.error().code()).isEqualTo(JsonRpcError.METHOD_NOT_FOUND);
+  }
+
+  @Test
   void callResponseWriteFailureDoesNotEscapeOrReachReplacementSession() throws Exception {
     JsonRpcServer server = new JsonRpcServer(JacksonHelper.DEFAULT, SILENCE);
     ArrayDeque<Runnable> queue = new ArrayDeque<>();
@@ -344,8 +446,24 @@ class JsonRpcServerCallTest {
     queue.removeFirst().run();
 
     WebSocketSession newSession = openSession(server, "agent-1");
-    assertThatCode(() -> outcome.complete(JsonRpcResponse.success(9L, "ok")))
-        .doesNotThrowAnyException();
+    Logger serverLogger = (Logger) LoggerFactory.getLogger(JsonRpcServer.class);
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    serverLogger.addAppender(appender);
+    try {
+      assertThatCode(() -> outcome.complete(JsonRpcResponse.success(9L, "ok")))
+          .doesNotThrowAnyException();
+
+      assertThat(
+              appender.list.stream()
+                  .map(ILoggingEvent::getFormattedMessage)
+                  .filter(message -> message.contains("call response write failed"))
+                  .count())
+          .as("写失败必须由库记录 WARN，不能只依赖 CompletableFuture 吞掉依赖阶段异常")
+          .isEqualTo(1);
+    } finally {
+      serverLogger.detachAppender(appender);
+    }
 
     verify(oldSession).sendMessage(any(TextMessage.class));
     verify(newSession, never()).sendMessage(any(TextMessage.class));

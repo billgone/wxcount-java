@@ -269,8 +269,8 @@ public class JsonRpcServer {
   }
 
   @SuppressWarnings("PMD.CloseResource")
-  void handleCall(String key, WebSocketSession session, JsonRpcRequest request) {
-    JsonRpcConnection conn = connections.get(key);
+  void handleCall(JsonRpcConnection conn, WebSocketSession session, JsonRpcRequest request) {
+    String key = conn.key();
     JsonRpcCallListener listener = callListener;
     if (listener == null) {
       writeCallResponse(
@@ -387,9 +387,13 @@ public class JsonRpcServer {
     }
   }
 
-  boolean ownsConnection(String key, WebSocketSession session) {
+  JsonRpcConnection ownedConnection(String key, WebSocketSession session) {
     JsonRpcConnection conn = connections.get(key);
-    return conn != null && conn.ownsSession(session);
+    return conn != null && conn.ownsSession(session) ? conn : null;
+  }
+
+  boolean ownsConnection(String key, WebSocketSession session) {
+    return ownedConnection(key, session) != null;
   }
 
   void handleResponse(String key, WebSocketSession session, JsonRpcResponse response) {
