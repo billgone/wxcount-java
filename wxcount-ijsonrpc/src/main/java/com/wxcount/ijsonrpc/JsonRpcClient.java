@@ -475,7 +475,9 @@ public class JsonRpcClient {
   @SuppressWarnings("PMD.CloseResource")
   public CompletableFuture<JsonRpcResponse> invoke(String method, Object params, Duration timeout) {
     if (stopped.get()) {
-      throw new InternalErrorException(SystemErrorCode.ILLEGAL_STATE, "client already shut down");
+      throw new InternalErrorException(
+          SystemErrorCode.ILLEGAL_STATE,
+          "client already shut down: clientState=STOPPED; create a new JsonRpcClient before invoking");
     }
     if (method == null || method.isBlank()) {
       throw new BadRequestException(

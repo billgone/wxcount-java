@@ -187,7 +187,9 @@ class JsonRpcClientInvokeTest {
             thrown ->
                 assertThat(((InternalErrorException) thrown).getErrorCode())
                     .isEqualTo(SystemErrorCode.ILLEGAL_STATE))
-        .hasMessageContaining("client already shut down");
+        .hasMessageContaining("client already shut down")
+        .hasMessageContaining("clientState=STOPPED")
+        .hasMessageContaining("create a new JsonRpcClient before invoking");
   }
 
   @Test
