@@ -20,11 +20,13 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.RejectedExecutionException;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.ArgumentMatcher;
 import org.slf4j.LoggerFactory;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -869,6 +871,38 @@ class JsonRpcMessageSizeTest {
     handler.handleTextMessage(session, new TextMessage(oversized));
     verify(session, never()).sendMessage(any(TextMessage.class));
     client.shutdown();
+  }
+
+  @Test
+  void oversizedInboundCallWriteFailureOnlyWarnsOnClient() throws Exception {
+    WebSocketSession session = mockSession();
+    JsonRpcClient client = connectedClient(session);
+    JsonRpcClientHandler handler = new JsonRpcClientHandler(client, Runnable::run);
+
+    ArgumentMatcher<TextMessage> errorWriteback =
+        message -> message.getPayload().contains("\"id\":42");
+    doThrow(new java.io.IOException("closed")).when(session).sendMessage(argThat(errorWriteback));
+    String oversized =
+        new JsonRpcCodec(JacksonHelper.DEFAULT)
+            .encodeRequest(JsonRpcRequest.call("slot.exec", Map.of("data", "中".repeat(200)), 42L));
+
+    Logger clientLogger = (Logger) LoggerFactory.getLogger(JsonRpcClient.class);
+    ListAppender<ILoggingEvent> clientLog = capture(clientLogger);
+    try {
+      assertThatCode(() -> handler.handleTextMessage(session, new TextMessage(oversized)))
+          .doesNotThrowAnyException();
+
+      verify(session).sendMessage(argThat(errorWriteback));
+      assertThat(
+              clientLog.list.stream()
+                  .map(ILoggingEvent::getFormattedMessage)
+                  .filter(message -> message.contains("error response write failed"))
+                  .count())
+          .isEqualTo(1);
+    } finally {
+      clientLogger.detachAppender(clientLog);
+      client.shutdown();
+    }
   }
 
   @Test
