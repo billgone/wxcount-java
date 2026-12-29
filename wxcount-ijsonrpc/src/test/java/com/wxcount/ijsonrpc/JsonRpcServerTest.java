@@ -169,6 +169,44 @@ class JsonRpcServerTest {
   }
 
   @Test
+  void requestCarryingResultMemberDoesNotCompleteMatchingInflightInvoke() throws Exception {
+    JsonRpcServer server = newServer();
+    server.setCallExecutor(Runnable::run);
+    List<JsonRpcRequest> calls = new CopyOnWriteArrayList<>();
+    server.onCall(
+        (key, session, request) -> {
+          calls.add(request);
+          return CompletableFuture.completedFuture(
+              JsonRpcResponse.success(request.id(), "answered"));
+        });
+    WebSocketSession session = openSession(server, "agent-1");
+    CompletableFuture<JsonRpcResponse> inflight =
+        server.invoke(
+            "agent-1", "slot.provision", null, Duration.ofSeconds(30));
+
+    pushMessage(
+        server,
+        session,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"agent.register\",\"id\":1,\"result\":{\"bogus\":true}}");
+
+    assertThat(calls).as("带 method 的帧按请求进 onCall").hasSize(1);
+    assertThat(calls.get(0).method()).isEqualTo("agent.register");
+    assertThat(calls.get(0).id()).isEqualTo(1L);
+    assertThat(inflight).as("请求帧的 result 不得伪完成在飞 invoke").isNotDone();
+
+    pushMessage(server, session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"real\"}");
+    assertThat(inflight.join().result()).isEqualTo("real");
+
+    ArgumentCaptor<TextMessage> sent = ArgumentCaptor.forClass(TextMessage.class);
+    verify(session, times(2)).sendMessage(sent.capture());
+    assertThat(server.codec().decodeRequest(sent.getAllValues().get(0).getPayload()).method())
+        .isEqualTo("slot.provision");
+    JsonRpcResponse answer = server.codec().decodeResponse(sent.getAllValues().get(1).getPayload());
+    assertThat(answer.id()).isEqualTo(1L);
+    assertThat(answer.result()).isEqualTo("answered");
+  }
+
+  @Test
   void notifyRoutesToListener() throws Exception {
     JsonRpcServer server = newServer();
     AtomicReference<String> receivedKey = new AtomicReference<>();

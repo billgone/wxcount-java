@@ -365,20 +365,64 @@ class JsonRpcClientInvokeTest {
   }
 
   @Test
-  void completedInvokeIsNotFailedByItsTimeoutTask() throws Exception {
+  void completedInvokeLeavesNoPendingEntryForLateFramesToMatch() throws Exception {
     WebSocketSession session = mockSession();
     JsonRpcClient client = connectedClient(session);
+    Logger logger = (Logger) LoggerFactory.getLogger(JsonRpcClient.class);
+    ListAppender<ILoggingEvent> logs = new ListAppender<>();
+    logs.start();
+    logger.addAppender(logs);
     try {
       CompletableFuture<JsonRpcResponse> future =
           client.invoke("x.y", null, Duration.ofMillis(100));
       client.handleIncoming(session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"ok\"}");
       assertThat(future.get(1, TimeUnit.SECONDS).result()).isEqualTo("ok");
 
-      Thread.sleep(150);
+      client.handleIncoming(session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"duplicate\"}");
 
+      assertThat(
+              logs.list.stream()
+                  .filter(event -> event.getLevel() == Level.WARN)
+                  .map(ILoggingEvent::getFormattedMessage)
+                  .toList())
+          .contains("[ijsonrpc-client] unmatched response dropped, sessionId=session-1, id=1");
       assertThat(future).isCompleted();
       assertThat(future.join().result()).isEqualTo("ok");
     } finally {
+      logger.detachAppender(logs);
+      client.shutdown();
+    }
+  }
+
+  @Test
+  void responseCarryingBothResultAndErrorIsWarnedAndLeavesTheInvokePending() throws Exception {
+    WebSocketSession session = mockSession();
+    JsonRpcClient client = connectedClient(session);
+    Logger logger = (Logger) LoggerFactory.getLogger(JsonRpcClient.class);
+    ListAppender<ILoggingEvent> logs = new ListAppender<>();
+    logs.start();
+    logger.addAppender(logs);
+    try {
+      CompletableFuture<JsonRpcResponse> future = client.invoke("x.y", null, Duration.ofSeconds(5));
+      String invalid = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null,\"error\":null}";
+
+      assertThatCode(() -> client.handleIncoming(session, invalid)).doesNotThrowAnyException();
+
+      assertThat(
+              logs.list.stream()
+                  .filter(event -> event.getLevel() == Level.WARN)
+                  .map(ILoggingEvent::getFormattedMessage)
+                  .toList())
+          .contains(
+              "[ijsonrpc-client] inbound message failed, length="
+                  + invalid.length()
+                  + ", err=JsonRpcException:protocol-error");
+      assertThat(future).isNotDone();
+
+      client.handleIncoming(session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"ok\"}");
+      assertThat(future.get(1, TimeUnit.SECONDS).result()).isEqualTo("ok");
+    } finally {
+      logger.detachAppender(logs);
       client.shutdown();
     }
   }
@@ -476,13 +520,107 @@ class JsonRpcClientInvokeTest {
   }
 
   @Test
-  void responseShapeCheckDistinguishesResponsesRequestsAndMalformedFrames() {
-    JsonRpcClient client =
-        new JsonRpcClient(JacksonHelper.DEFAULT, new JsonRpcDispatcher(), Runnable::run);
+  void invokeDeliversErrorDataFromThePeerResponse() throws Exception {
+    WebSocketSession session = mockSession();
+    JsonRpcClient client = connectedClient(session);
     try {
-      assertThat(client.isResponseShaped("{\"id\":1,\"result\":\"ok\"}")).isTrue();
-      assertThat(client.isResponseShaped("{\"method\":\"x.y\",\"id\":1}")).isFalse();
-      assertThat(client.isResponseShaped("not-json")).isFalse();
+      CompletableFuture<JsonRpcResponse> future =
+          client.invoke("agent.register", null, Duration.ofSeconds(5));
+
+      client.handleIncoming(
+          session,
+          "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"conflict\",\"data\":{\"httpStatus\":409}}}");
+
+      JsonRpcResponse response = future.get(1, TimeUnit.SECONDS);
+      assertThat(response.id()).isEqualTo(1L);
+      assertThat(response.result()).isNull();
+      assertThat(response.error().code()).isEqualTo(-32_000);
+      assertThat(response.error().message()).isEqualTo("conflict");
+      assertThat(response.error().data()).isEqualTo(Map.of("httpStatus", 409));
+    } finally {
+      client.shutdown();
+    }
+  }
+
+  @Test
+  void invokeDeliversMethodNotFoundFromThePeerResponse() throws Exception {
+    WebSocketSession session = mockSession();
+    JsonRpcClient client = connectedClient(session);
+    try {
+      CompletableFuture<JsonRpcResponse> future =
+          client.invoke("agent.register", null, Duration.ofSeconds(5));
+
+      client.handleIncoming(
+          session,
+          "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"method not found: agent.register\"}}");
+
+      JsonRpcResponse response = future.get(1, TimeUnit.SECONDS);
+      assertThat(response.result()).isNull();
+      assertThat(response.error().code()).isEqualTo(JsonRpcError.METHOD_NOT_FOUND);
+      assertThat(response.error().message()).isEqualTo("method not found: agent.register");
+      assertThat(response.error().data()).isNull();
+    } finally {
+      client.shutdown();
+    }
+  }
+
+  @Test
+  void requestAndResponseSharingAnIdAreRoutedIndependently() throws Exception {
+    WebSocketSession session = mockSession();
+    JsonRpcDispatcher dispatcher = new JsonRpcDispatcher();
+    dispatcher.register("slot.ping", req -> "pong");
+    JsonRpcClient client = connectedClient(session, dispatcher, Runnable::run);
+    JsonRpcClientHandler handler = new JsonRpcClientHandler(client, Runnable::run);
+    try {
+      CompletableFuture<JsonRpcResponse> future =
+          client.invoke("agent.register", null, Duration.ofSeconds(5));
+
+      handler.handleTextMessage(
+          session, new TextMessage("{\"jsonrpc\":\"2.0\",\"method\":\"slot.ping\",\"id\":1}"));
+      assertThat(future).as("对端的请求帧不得完成 client 的在飞 invoke").isNotDone();
+
+      handler.handleTextMessage(
+          session, new TextMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"registered\"}"));
+      assertThat(future.get(1, TimeUnit.SECONDS).result()).isEqualTo("registered");
+
+      ArgumentCaptor<TextMessage> sent = ArgumentCaptor.forClass(TextMessage.class);
+      verify(session, times(2)).sendMessage(sent.capture());
+      assertThat(sent.getAllValues().get(0).getPayload())
+          .contains("\"method\":\"agent.register\"")
+          .contains("\"id\":1");
+      assertThat(sent.getAllValues().get(1).getPayload())
+          .contains("\"result\":\"pong\"")
+          .contains("\"id\":1")
+          .doesNotContain("\"method\"");
+    } finally {
+      client.shutdown();
+    }
+  }
+
+  @Test
+  void requestCarryingResultMemberDoesNotCompleteMatchingInvoke() throws Exception {
+    WebSocketSession session = mockSession();
+    JsonRpcDispatcher dispatcher = new JsonRpcDispatcher();
+    dispatcher.register("slot.provision", req -> "provisioned");
+    JsonRpcClient client = connectedClient(session, dispatcher, Runnable::run);
+    JsonRpcClientHandler handler = new JsonRpcClientHandler(client, Runnable::run);
+    try {
+      CompletableFuture<JsonRpcResponse> future =
+          client.invoke("agent.register", null, Duration.ofSeconds(5));
+
+      handler.handleTextMessage(
+          session,
+          new TextMessage(
+              "{\"jsonrpc\":\"2.0\",\"method\":\"slot.provision\",\"id\":1,\"result\":null}"));
+      assertThat(future).as("带 method 的帧不得伪完成在飞 invoke").isNotDone();
+
+      handler.handleTextMessage(
+          session, new TextMessage("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"registered\"}"));
+      assertThat(future.get(1, TimeUnit.SECONDS).result()).isEqualTo("registered");
+
+      ArgumentCaptor<TextMessage> sent = ArgumentCaptor.forClass(TextMessage.class);
+      verify(session, times(2)).sendMessage(sent.capture());
+      assertThat(sent.getAllValues().get(1).getPayload()).contains("\"result\":\"provisioned\"");
     } finally {
       client.shutdown();
     }

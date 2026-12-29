@@ -4,6 +4,7 @@
  */
 package com.wxcount.ijsonrpc;
 
+import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
@@ -13,6 +14,7 @@ import com.wxcount.common.json.JacksonHelper;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -23,6 +25,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
+import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 
@@ -33,6 +36,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -194,6 +198,174 @@ class JsonRpcServerCallTest {
   }
 
   @Test
+  void listenerFailuresAreWarnedWithStackTraceKeyMethodAndId() throws Exception {
+    JsonRpcServer server = new JsonRpcServer(JacksonHelper.DEFAULT, SILENCE);
+    CompletableFuture<JsonRpcResponse> outcome = new CompletableFuture<>();
+    server.setCallExecutor(Runnable::run);
+    server.onCall(
+        (key, session, request) -> {
+          if ("x.sync".equals(request.method())) {
+            throw new IllegalStateException("listener bug");
+          }
+          return outcome;
+        });
+    WebSocketSession session = openSession(server, "agent-1");
+    Logger serverLogger = (Logger) LoggerFactory.getLogger(JsonRpcServer.class);
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    serverLogger.addAppender(appender);
+    try {
+      server
+          .handler()
+          .handleMessage(
+              session, new TextMessage("{\"jsonrpc\":\"2.0\",\"method\":\"x.sync\",\"id\":9}"));
+      server
+          .handler()
+          .handleMessage(
+              session, new TextMessage("{\"jsonrpc\":\"2.0\",\"method\":\"x.async\",\"id\":10}"));
+      outcome.completeExceptionally(new IllegalArgumentException("future bug"));
+
+      List<ILoggingEvent> failures =
+          appender.list.stream()
+              .filter(event -> event.getLevel() == Level.ERROR)
+              .filter(event -> event.getFormattedMessage().contains("call failed"))
+              .toList();
+      assertThat(failures).hasSize(2);
+      assertThat(failures.get(0).getFormattedMessage())
+          .contains("key=agent-1")
+          .contains("method=x.sync")
+          .contains("id=9");
+      assertThat(failures.get(0).getThrowableProxy())
+          .isNotNull()
+          .satisfies(proxy -> assertThat(proxy.getMessage()).isEqualTo("listener bug"));
+      assertThat(failures.get(1).getFormattedMessage())
+          .contains("key=agent-1")
+          .contains("method=x.async")
+          .contains("id=10");
+      assertThat(failures.get(1).getThrowableProxy())
+          .isNotNull()
+          .satisfies(proxy -> assertThat(proxy.getMessage()).isEqualTo("future bug"));
+
+      ArgumentCaptor<TextMessage> sent = ArgumentCaptor.forClass(TextMessage.class);
+      verify(session, times(2)).sendMessage(sent.capture());
+      assertThat(server.codec().decodeResponse(sent.getAllValues().get(0).getPayload()).error())
+          .satisfies(error -> assertThat(error.code()).isEqualTo(JsonRpcError.INTERNAL_ERROR));
+      assertThat(server.codec().decodeResponse(sent.getAllValues().get(1).getPayload()).error())
+          .satisfies(error -> assertThat(error.code()).isEqualTo(JsonRpcError.INTERNAL_ERROR));
+    } finally {
+      serverLogger.detachAppender(appender);
+    }
+  }
+
+  @Test
+  void listenerErrorIsAnsweredWithInternalErrorAndWarned() throws Exception {
+    JsonRpcServer server = new JsonRpcServer(JacksonHelper.DEFAULT, SILENCE);
+    server.setCallExecutor(Runnable::run);
+    server.onCall(
+        (key, session, request) -> {
+          if ("x.sync".equals(request.method())) {
+            throw new NoClassDefFoundError("host class missing");
+          }
+          return CompletableFuture.failedFuture(new NoClassDefFoundError("async class missing"));
+        });
+    WebSocketSession session = openSession(server, "agent-1");
+    Logger serverLogger = (Logger) LoggerFactory.getLogger(JsonRpcServer.class);
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    serverLogger.addAppender(appender);
+    try {
+      assertThatCode(
+              () ->
+                  server
+                      .handler()
+                      .handleMessage(
+                          session,
+                          new TextMessage("{\"jsonrpc\":\"2.0\",\"method\":\"x.sync\",\"id\":9}")))
+          .doesNotThrowAnyException();
+      assertThatCode(
+              () ->
+                  server
+                      .handler()
+                      .handleMessage(
+                          session,
+                          new TextMessage(
+                              "{\"jsonrpc\":\"2.0\",\"method\":\"x.async\",\"id\":10}")))
+          .doesNotThrowAnyException();
+
+      ArgumentCaptor<TextMessage> sent = ArgumentCaptor.forClass(TextMessage.class);
+      verify(session, times(2)).sendMessage(sent.capture());
+      JsonRpcResponse sync = server.codec().decodeResponse(sent.getAllValues().get(0).getPayload());
+      assertThat(sync.id()).isEqualTo(9L);
+      assertThat(sync.error().code()).isEqualTo(JsonRpcError.INTERNAL_ERROR);
+      assertThat(sync.error().message()).isEqualTo("host class missing");
+      JsonRpcResponse async =
+          server.codec().decodeResponse(sent.getAllValues().get(1).getPayload());
+      assertThat(async.id()).isEqualTo(10L);
+      assertThat(async.error().code()).isEqualTo(JsonRpcError.INTERNAL_ERROR);
+      assertThat(async.error().message()).isEqualTo("async class missing");
+      assertThat(
+              appender.list.stream()
+                  .filter(event -> event.getLevel() == Level.ERROR)
+                  .filter(event -> event.getFormattedMessage().contains("call failed"))
+                  .map(ILoggingEvent::getThrowableProxy)
+                  .toList())
+          .hasSize(2)
+          .allSatisfy(
+              proxy ->
+                  assertThat(proxy.getMessage()).isIn("host class missing", "async class missing"));
+    } finally {
+      serverLogger.detachAppender(appender);
+    }
+  }
+
+  static final class UnencodableResult {
+
+    public String getValue() {
+      throw new IllegalStateException("getter bug");
+    }
+  }
+
+  @Test
+  void unencodableCallResultIsAnsweredWithCompactInternalErrorAndWarned() throws Exception {
+    JsonRpcServer server = new JsonRpcServer(JacksonHelper.DEFAULT, SILENCE);
+    ArrayDeque<Runnable> queue = new ArrayDeque<>();
+    server.setCallExecutor(queue::add);
+    CompletableFuture<JsonRpcResponse> outcome = new CompletableFuture<>();
+    server.onCall((key, session, request) -> outcome);
+    WebSocketSession session = openSession(server, "agent-1");
+    push(server, session);
+    assertThat(queue).hasSize(1);
+    queue.removeFirst().run();
+    Logger serverLogger = (Logger) LoggerFactory.getLogger(JsonRpcServer.class);
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    serverLogger.addAppender(appender);
+    try {
+      assertThatCode(() -> outcome.complete(JsonRpcResponse.success(9L, new UnencodableResult())))
+          .doesNotThrowAnyException();
+
+      JsonRpcResponse response = onlyResponse(server, session);
+      assertThat(response.id()).isEqualTo(9L);
+      assertThat(response.error().code()).isEqualTo(JsonRpcError.INTERNAL_ERROR);
+      assertThat(response.result()).isNull();
+      List<ILoggingEvent> encodingFailures =
+          appender.list.stream()
+              .filter(event -> event.getLevel() == Level.ERROR)
+              .filter(
+                  event -> event.getFormattedMessage().contains("call response encoding failed"))
+              .toList();
+      assertThat(encodingFailures).hasSize(1);
+      assertThat(encodingFailures.get(0).getFormattedMessage())
+          .contains("key=agent-1")
+          .contains("method=x.y")
+          .contains("id=9");
+      assertThat(encodingFailures.get(0).getThrowableProxy()).isNotNull();
+    } finally {
+      serverLogger.detachAppender(appender);
+    }
+  }
+
+  @Test
   void listenerReturningNullDoesNotWriteResponse() throws Exception {
     JsonRpcServer server = new JsonRpcServer(JacksonHelper.DEFAULT, SILENCE);
     server.setCallExecutor(Runnable::run);
@@ -280,13 +452,19 @@ class JsonRpcServerCallTest {
   }
 
   @Test
-  void onCallBeforeSetCallExecutorFailsFast() {
+  void onCallBeforeSetCallExecutorFailsFastWithGuidance() {
     JsonRpcServer server = new JsonRpcServer(JacksonHelper.DEFAULT, SILENCE);
     assertThatThrownBy(
             () -> server.onCall((key, session, request) -> CompletableFuture.completedFuture(null)))
         .isInstanceOf(InternalErrorException.class)
-        .hasMessageContaining("call executor");
-    assertThatThrownBy(() -> server.setCallExecutor(null)).isInstanceOf(BadRequestException.class);
+        .hasMessageContaining("call executor must be set before onCall")
+        .hasMessageContaining("callExecutor=null")
+        .hasMessageContaining("call setCallExecutor(Executor) before onCall");
+    assertThatThrownBy(() -> server.setCallExecutor(null))
+        .isInstanceOf(BadRequestException.class)
+        .hasMessageContaining("call executor must not be null")
+        .hasMessageContaining("callExecutor=null")
+        .hasMessageContaining("pass a non-null executor");
   }
 
   @Test
@@ -409,9 +587,7 @@ class JsonRpcServerCallTest {
           JsonRpcConnection ownedConnection(String key, WebSocketSession session) {
             JsonRpcConnection conn = super.ownedConnection(key, session);
             if (conn != null) {
-              handler()
-                  .afterConnectionClosed(
-                      session, org.springframework.web.socket.CloseStatus.NORMAL);
+              handler().afterConnectionClosed(session, CloseStatus.NORMAL);
             }
             return conn;
           }

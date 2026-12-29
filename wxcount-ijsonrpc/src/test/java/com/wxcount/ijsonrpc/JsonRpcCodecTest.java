@@ -127,19 +127,38 @@ class JsonRpcCodecTest {
   }
 
   @Test
-  void discriminatesResponseByTopLevelMembers() {
-    assertThat(codec.isResponse("{\"jsonrpc\":\"2.0\",\"result\":\"r\",\"id\":1}")).isTrue();
-    assertThat(
-            codec.isResponse(
-                "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"no\"},\"id\":1}"))
-        .isTrue();
-    assertThat(codec.isResponse("{\"jsonrpc\":\"2.0\",\"method\":\"x.y\",\"params\":{}}"))
-        .isFalse();
+  void responseShapeRequiresNoMethodAndResultOrErrorOnBothParsingPaths() {
+    String[] responses = {
+      "{\"jsonrpc\":\"2.0\",\"result\":\"r\",\"id\":1}",
+      "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"no\"},\"id\":1}",
+      "{\"result\":\"r\",\"id\":1}",
+      "{\"jsonrpc\":\"2.0\",\"result\":null}"
+    };
+    for (String response : responses) {
+      assertThat(codec.isResponse(response)).as("response frame: %s", response).isTrue();
+      assertThat(codec.parseOversizedHeader(response).response())
+          .as("streaming header agrees on response frame: %s", response)
+          .isTrue();
+    }
 
-    assertThat(
-            codec.isResponse(
-                "{\"jsonrpc\":\"2.0\",\"method\":\"x.y\",\"params\":{\"result\":\"embedded\"}}"))
-        .isFalse();
+    String[] requests =
+        new String[] {
+          "{\"jsonrpc\":\"2.0\",\"method\":\"x.y\",\"params\":{}}",
+
+          "{\"jsonrpc\":\"2.0\",\"method\":\"x.y\",\"params\":{\"result\":\"embedded\"}}",
+
+          "{\"jsonrpc\":\"2.0\",\"method\":\"x.y\",\"id\":1,\"result\":\"embedded\"}",
+          "{\"jsonrpc\":\"2.0\",\"method\":\"agent.register\",\"error\":{\"code\":-1,\"message\":\"x\"}}"
+        };
+    for (String request : requests) {
+      assertThat(codec.isResponse(request)).as("request frame: %s", request).isFalse();
+      assertThat(codec.parseOversizedHeader(request).response())
+          .as("streaming header agrees on request frame: %s", request)
+          .isFalse();
+    }
+
+    assertThat(codec.isResponse("{\"jsonrpc\":\"2.0\",\"id\":1}")).isFalse();
+    assertThat(codec.parseOversizedHeader("{\"jsonrpc\":\"2.0\",\"id\":1}").isGarbage()).isTrue();
   }
 
   @Test

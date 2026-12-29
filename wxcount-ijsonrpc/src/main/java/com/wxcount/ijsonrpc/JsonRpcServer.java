@@ -273,12 +273,13 @@ public class JsonRpcServer {
   public void onCall(JsonRpcCallListener listener) {
     if (callExecutor == null) {
       throw new InternalErrorException(
-          SystemErrorCode.ILLEGAL_STATE, "call executor must be set before onCall");
+          SystemErrorCode.ILLEGAL_STATE,
+          "call executor must be set before onCall: callExecutor=null; call setCallExecutor(Executor) before onCall");
     }
     this.callListener = listener;
   }
 
-  @SuppressWarnings("PMD.CloseResource")
+  @SuppressWarnings({"PMD.CloseResource", "PMD.AvoidCatchingThrowable"})
   void handleCall(JsonRpcConnection conn, WebSocketSession session, JsonRpcRequest request) {
     String key = conn.key();
     JsonRpcCallListener listener = callListener;
@@ -296,7 +297,8 @@ public class JsonRpcServer {
             CompletableFuture<JsonRpcResponse> outcome;
             try {
               outcome = listener.onCall(key, session, request);
-            } catch (Exception e) {
+            } catch (Throwable e) {
+
               outcome = CompletableFuture.failedFuture(e);
             }
             if (outcome == null) {
@@ -307,11 +309,23 @@ public class JsonRpcServer {
                   if (error == null && response == null) {
                     return;
                   }
+                  if (error != null) {
+                    log.error(
+                        "[ijsonrpc-server] call failed, key={}, method={}, id={}",
+                        key,
+                        JsonRpcServerHandler.brief(request.method()),
+                        request.id(),
+                        error);
+                  }
                   writeCallResponse(conn, request, response, error);
                 });
           });
     } catch (RejectedExecutionException e) {
-      log.warn("[ijsonrpc-server] call executor saturated, key={}, id={}", key, request.id());
+      log.warn(
+          "[ijsonrpc-server] call executor saturated, key={}, method={}, id={}",
+          key,
+          JsonRpcServerHandler.brief(request.method()),
+          request.id());
       writeCallResponse(conn, request, null, e);
     }
   }
@@ -320,33 +334,47 @@ public class JsonRpcServer {
       JsonRpcConnection conn, JsonRpcRequest request, JsonRpcResponse response, Throwable error) {
     long id = request.id();
     JsonRpcResponse effective =
-        (error == null && response != null)
-            ? response
-            : JsonRpcResponse.failure(
+        error != null
+            ? JsonRpcResponse.failure(
                 id,
                 JsonRpcError.internalError(
-                    error != null
-                        ? (error.getMessage() != null ? error.getMessage() : error.toString())
-                        : "onCall returned no response"));
-    String encoded =
-        codec.encodeResponse(new JsonRpcResponse(effective.result(), effective.error(), id));
-    String payload;
-    try {
-      JsonRpcMessageLimits.requireWithin(encoded, maxMessageBytes, "call response");
-      payload = encoded;
-    } catch (JsonRpcException tooLarge) {
-      payload =
-          codec.encodeResponse(
-              JsonRpcResponse.failure(
-                  id,
-                  JsonRpcError.responseTooLarge(
-                      JsonRpcMessageLimits.utf8Length(encoded), maxMessageBytes)));
-    }
+                    error.getMessage() != null ? error.getMessage() : error.toString()))
+            : response;
+    String payload = encodeCallResponse(conn, request, effective);
     try {
       conn.send(payload);
     } catch (Exception e) {
       log.warn(
           "[ijsonrpc-server] call response write failed, key={}, id={}, err={}", conn.key(), id, e);
+    }
+  }
+
+  private String encodeCallResponse(
+      JsonRpcConnection conn, JsonRpcRequest request, JsonRpcResponse response) {
+    long id = request.id();
+    String encoded;
+    try {
+      encoded = codec.encodeResponse(new JsonRpcResponse(response.result(), response.error(), id));
+    } catch (RuntimeException encodeFailure) {
+      log.error(
+          "[ijsonrpc-server] call response encoding failed, key={}, method={}, id={}, err={}",
+          conn.key(),
+          JsonRpcServerHandler.brief(request.method()),
+          id,
+          encodeFailure);
+      return codec.encodeResponse(
+          JsonRpcResponse.failure(
+              id, JsonRpcError.internalError("call response could not be encoded")));
+    }
+    try {
+      JsonRpcMessageLimits.requireWithin(encoded, maxMessageBytes, "call response");
+      return encoded;
+    } catch (JsonRpcException tooLarge) {
+      return codec.encodeResponse(
+          JsonRpcResponse.failure(
+              id,
+              JsonRpcError.responseTooLarge(
+                  JsonRpcMessageLimits.utf8Length(encoded), maxMessageBytes)));
     }
   }
 

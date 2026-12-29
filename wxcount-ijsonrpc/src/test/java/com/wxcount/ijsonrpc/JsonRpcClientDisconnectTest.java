@@ -356,10 +356,45 @@ class JsonRpcClientDisconnectTest {
     client.onDisconnected(notifications::incrementAndGet);
 
     handler.afterConnectionClosed(oldSession, CloseStatus.GOING_AWAY);
-    Thread.sleep(150);
 
     assertThat(notifications.get()).isZero();
     verify(newSession, never()).close(any());
+    client.shutdown();
+  }
+
+  @Test
+  void supersedingClosedSessionWhoseCloseCallbackHasNotArrivedFailsItsInflightInvokes()
+      throws Exception {
+    ScriptedWebSocketClient wsClient = new ScriptedWebSocketClient();
+    WebSocketSession oldSession = openSession(wsClient, "sess-old");
+    JsonRpcClient client = newClient(wsClient, new ReconnectPolicy(60_000, 60_000));
+    client.connect(URI_ENDPOINT, AUTH);
+    wsClient.awaitExecute(1);
+    CompletableFuture<JsonRpcResponse> inflight =
+        client.invoke("x.y", null, Duration.ofSeconds(30));
+    inflight.whenComplete((response, error) -> client.disconnect());
+    AtomicInteger notifications = new AtomicInteger();
+    client.onDisconnected(notifications::incrementAndGet);
+
+    when(oldSession.isOpen()).thenReturn(false);
+    WebSocketSession newSession = openSession(wsClient, "sess-new");
+    client.connect(URI_ENDPOINT, AUTH);
+
+    assertThatThrownBy(() -> inflight.get(1, TimeUnit.SECONDS))
+        .hasCauseInstanceOf(JsonRpcException.class)
+        .satisfies(
+            thrown ->
+                assertThat(((JsonRpcException) thrown.getCause()).getErrorCode())
+                    .isEqualTo(IjsonrpcErrorCode.CONNECTION_FAILED))
+        .satisfies(thrown -> assertThat(thrown.getCause()).hasMessage("superseded"));
+    assertThat(client.connectionToken()).isSameAs(newSession);
+    verify(newSession, never()).close(any());
+    assertThat(notifications.get()).as("顶替不是断连").isZero();
+
+    new JsonRpcClientHandler(client, Runnable::run)
+        .afterConnectionClosed(oldSession, CloseStatus.GOING_AWAY);
+    assertThat(notifications.get()).isZero();
+    assertThat(wsClient.executeCount.get()).isEqualTo(2);
     client.shutdown();
   }
 

@@ -11,6 +11,7 @@ import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
+import tools.jackson.databind.JsonNode;
 
 @Slf4j
 public class JsonRpcClientHandler extends TextWebSocketHandler {
@@ -32,22 +33,42 @@ public class JsonRpcClientHandler extends TextWebSocketHandler {
   protected void handleTextMessage(WebSocketSession session, TextMessage message) {
     String payload = message.getPayload();
     if (JsonRpcMessageLimits.exceeds(payload, client.maxMessageBytes())) {
-      if (client.isResponseShaped(payload)) {
-        client.handleOversizedInbound(session, payload);
-      } else {
-        submit(() -> client.handleOversizedInbound(session, payload), session);
-      }
+      routeOversized(session, payload);
       return;
     }
     if (isControlFrame(payload)) {
       client.handleIncoming(session, payload);
       return;
     }
-    if (client.isResponseShaped(payload)) {
-      client.handleIncoming(session, payload);
+    JsonNode frame;
+    try {
+      frame = client.codec().readTree(payload);
+    } catch (RuntimeException unparseable) {
+
+      client.warnInboundFailure(payload, unparseable);
       return;
     }
-    submit(() -> client.handleIncoming(session, payload), session);
+    if (client.codec().isResponse(frame)) {
+      client.handleIncoming(session, payload, frame);
+      return;
+    }
+    submit(() -> client.handleIncoming(session, payload, frame), session);
+  }
+
+  private void routeOversized(WebSocketSession session, String payload) {
+    JsonRpcCodec.OversizedHeader header;
+    try {
+      header = client.codec().parseOversizedHeader(payload);
+    } catch (RuntimeException unparseable) {
+
+      client.warnUnparseableOversized(payload, unparseable);
+      return;
+    }
+    if (header.response()) {
+      client.handleOversizedInbound(session, payload, header);
+    } else {
+      submit(() -> client.handleOversizedInbound(session, payload, header), session);
+    }
   }
 
   private void submit(Runnable task, WebSocketSession session) {

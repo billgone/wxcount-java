@@ -463,7 +463,7 @@ class JsonRpcMessageSizeTest {
   }
 
   @Test
-  void oversizedInboundCallWriteFailureOnlyWarnsAndStillAttemptsOldSession() throws Exception {
+  void oversizedInboundCallWriteFailureOnlyWarns() throws Exception {
     WebSocketSession session = mockSession();
     JsonRpcServer server = serverWithSession(session);
     doThrow(new java.io.IOException("closed")).when(session).sendMessage(any(TextMessage.class));

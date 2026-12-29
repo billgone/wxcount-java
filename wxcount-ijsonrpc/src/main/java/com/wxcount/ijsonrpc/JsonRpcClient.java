@@ -32,6 +32,7 @@ import org.springframework.web.socket.WebSocketHttpHeaders;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.client.WebSocketClient;
 import org.springframework.web.socket.client.standard.StandardWebSocketClient;
+import tools.jackson.databind.JsonNode;
 
 @SuppressWarnings("PMD.CouplingBetweenObjects")
 @Slf4j
@@ -188,6 +189,10 @@ public class JsonRpcClient {
     return maxMessageBytes;
   }
 
+  JsonRpcCodec codec() {
+    return codec;
+  }
+
   public void onAck(Consumer<String> listener) {
     this.ackListener = listener;
   }
@@ -214,7 +219,9 @@ public class JsonRpcClient {
 
   public void connect(URI uri, String authorizationHeader) {
     if (stopped.get()) {
-      throw new InternalErrorException(SystemErrorCode.ILLEGAL_STATE, "client already shut down");
+      throw new InternalErrorException(
+          SystemErrorCode.ILLEGAL_STATE,
+          "client already shut down: clientState=STOPPED; create a new JsonRpcClient before connecting");
     }
     this.lastUri = uri;
     this.lastAuthorizationHeader = authorizationHeader;
@@ -294,6 +301,10 @@ public class JsonRpcClient {
       stoppedNow = stopped.get();
       sessionAlreadyClosed = !stoppedNow && !established.isOpen();
       if (!stoppedNow && !sessionAlreadyClosed) {
+        if (this.session != null) {
+
+          failInflightOfSupersededSession();
+        }
         this.session = established;
 
         reconnectAttempt.set(0);
@@ -329,6 +340,12 @@ public class JsonRpcClient {
       }
     }
     return true;
+  }
+
+  @SuppressWarnings("PMD.NullAssignment")
+  private void failInflightOfSupersededSession() {
+    this.session = null;
+    pending.failAll(new JsonRpcException(IjsonrpcErrorCode.CONNECTION_FAILED, "superseded"));
   }
 
   private void scheduleReconnectAfterReleasingCas() {
@@ -549,7 +566,11 @@ public class JsonRpcClient {
                         new JsonRpcException(
                             IjsonrpcErrorCode.INVOKE_TIMEOUT, "invoke timeout: " + method));
                 if (failed) {
-                  log.warn("[ijsonrpc-client] invoke timeout, method={}, id={}", method, id);
+                  log.warn(
+                      "[ijsonrpc-client] invoke timeout, method={}, id={}, sessionId={}",
+                      method,
+                      id,
+                      current.getId());
                 }
               },
               timeout.toMillis(),
@@ -559,7 +580,11 @@ public class JsonRpcClient {
           new JsonRpcException(
               IjsonrpcErrorCode.CONNECTION_FAILED, "scheduler rejected invoke: " + method, e);
       pending.fail(id, failure);
-      log.warn("[ijsonrpc-client] invoke timeout scheduling failed, method={}, id={}", method, id);
+      log.warn(
+          "[ijsonrpc-client] invoke timeout scheduling failed, method={}, id={}, sessionId={}",
+          method,
+          id,
+          current.getId());
       return future;
     }
     future.whenComplete((response, error) -> timeoutTask.cancel(false));
@@ -568,7 +593,12 @@ public class JsonRpcClient {
       current.sendMessage(new TextMessage(payload));
     } catch (Exception e) {
       pending.fail(id, new JsonRpcException(IjsonrpcErrorCode.CONNECTION_FAILED, "send failed", e));
-      log.warn("[ijsonrpc-client] invoke send failed, method={}, id={}, err={}", method, id, e);
+      log.warn(
+          "[ijsonrpc-client] invoke send failed, method={}, id={}, sessionId={}, err={}",
+          method,
+          id,
+          current.getId(),
+          e);
     } finally {
       sendLock.unlock();
     }
@@ -627,10 +657,10 @@ public class JsonRpcClient {
   }
 
   @SuppressWarnings("PMD.CompareObjectsWithEquals")
-  void handleOversizedInbound(WebSocketSession session, String payload) {
+  void handleOversizedInbound(
+      WebSocketSession session, String payload, JsonRpcCodec.OversizedHeader header) {
     long bytes = JsonRpcMessageLimits.utf8Length(payload);
     try {
-      JsonRpcCodec.OversizedHeader header = codec.parseOversizedHeader(payload);
       if (header.response()) {
         Long id = header.id();
         JsonRpcException failure =
@@ -702,49 +732,63 @@ public class JsonRpcClient {
       }
     } catch (Exception e) {
       log.warn(
-          "[ijsonrpc-client] oversized inbound frame dropped (unparseable/send failed), bytes={}, limit={}, err={}",
+          "[ijsonrpc-client] oversized inbound frame dropped (error response write failed), bytes={}, limit={}, err={}",
           bytes,
           maxMessageBytes,
           JsonRpcServerHandler.summarize(e));
     }
   }
 
-  boolean isResponseShaped(String payload) {
-    try {
-      return codec.parseOversizedHeader(payload).response();
-    } catch (RuntimeException e) {
-      return false;
-    }
+  void warnUnparseableOversized(String payload, Exception cause) {
+    log.warn(
+        "[ijsonrpc-client] oversized inbound frame dropped (unparseable), bytes={}, limit={}, err={}",
+        JsonRpcMessageLimits.utf8Length(payload),
+        maxMessageBytes,
+        JsonRpcServerHandler.summarize(cause));
   }
 
   void handleIncoming(WebSocketSession session, String payload) {
+    JsonNode frame;
     try {
-      if (codec.isResponse(payload)) {
-        handleResponse(session, payload);
+      frame = codec.readTree(payload);
+    } catch (Exception unparseable) {
+      warnInboundFailure(payload, unparseable);
+      return;
+    }
+    handleIncoming(session, payload, frame);
+  }
+
+  void handleIncoming(WebSocketSession session, String payload, JsonNode frame) {
+    try {
+      if (codec.isResponse(frame)) {
+        handleResponse(session, frame);
         return;
       }
-      JsonRpcRequest request = codec.decodeRequest(payload);
+      JsonRpcRequest request = codec.decodeRequest(frame);
       if (request.isNotification()) {
         handleNotify(session, request);
       } else {
         handleCall(session, request);
       }
     } catch (Exception e) {
-
-      log.warn(
-          "[ijsonrpc-client] inbound message failed, length={}, err={}",
-          payload.length(),
-          JsonRpcServerHandler.summarize(e));
+      warnInboundFailure(payload, e);
     }
   }
 
+  void warnInboundFailure(String payload, Exception cause) {
+    log.warn(
+        "[ijsonrpc-client] inbound message failed, length={}, err={}",
+        payload.length(),
+        JsonRpcServerHandler.summarize(cause));
+  }
+
   @SuppressWarnings({"PMD.CompareObjectsWithEquals", "PMD.CloseResource"})
-  private void handleResponse(WebSocketSession session, String payload) {
+  private void handleResponse(WebSocketSession session, JsonNode frame) {
     if (session != this.session) {
       log.warn("[ijsonrpc-client] stale response ignored, sessionId={}", session.getId());
       return;
     }
-    JsonRpcResponse response = codec.decodeResponse(payload);
+    JsonRpcResponse response = codec.decodeResponse(frame);
     if (!pending.complete(response)) {
       log.warn(
           "[ijsonrpc-client] unmatched response dropped, sessionId={}, id={}",
